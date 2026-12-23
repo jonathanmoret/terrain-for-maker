@@ -94,3 +94,7 @@ GitHub Actions compile les paquets, les installe et les ouvre sur chaque systèm
 | `paquets/` | Les installateurs, leurs essais, l'icône et les licences |
 | `src/render.rs`, `src/shader.wgsl` | L'affichage 3D |
 | `src/app/` | La fenêtre |
+
+## Licence
+
+Terrain for Maker est distribué sous [licence MIT](LICENSE). Les licences des composants inclus se trouvent dans [`paquets/LICENCES.txt`](paquets/LICENCES.txt).

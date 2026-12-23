@@ -3,6 +3,7 @@ name = "terrain-for-maker"
 version = "1.0.0"
 edition = "2024"
 description = "Éditeur de terrain multiplateforme pour l'impression 3D, le tracé, la découpe laser et l'export de heightmap"
+license = "MIT"
 publish = false
 
 [lib]
