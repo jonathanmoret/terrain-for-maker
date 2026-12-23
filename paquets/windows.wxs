@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Paquet Windows pour déployer l'application sur plusieurs ordinateurs
+     (WiX 3.14). Il s'installe pour tous les utilisateurs, avec des droits
+     d'administrateur. UpgradeCode ne doit jamais changer : il permet à une
+     nouvelle version de remplacer l'ancienne. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Terrain for Maker" Version="$(var.Version)" Manufacturer="Terrain for Maker"
+           Language="1036" Codepage="1252" UpgradeCode="7E1B3C52-94A6-4D0F-8B27-5C6E2F9A1D83">
+    <Package InstallerVersion="500" InstallScope="perMachine" Compressed="yes" Platform="x64"
+             Languages="1036" SummaryCodepage="1252" Description="Terrain for Maker $(var.Version)" />
+    <MajorUpgrade DowngradeErrorMessage="Une version plus récente de Terrain for Maker est déjà installée." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Le nom finit comme le programme : Windows l'exige pour le raccourci. -->
+    <Icon Id="terrain.exe" SourceFile="paquets\icone.ico" />
+    <Property Id="ARPPRODUCTICON" Value="terrain.exe" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Terrain for Maker">
+          <Component Id="Programme" Guid="*" Win64="yes">
+            <File Id="Executable" Source="target\release\terrain-for-maker.exe" KeyPath="yes">
+              <Shortcut Id="MenuDemarrer" Directory="ProgramMenuFolder" Name="Terrain for Maker"
+                        WorkingDirectory="INSTALLFOLDER" Icon="terrain.exe" Advertise="yes" />
+            </File>
+            <!-- Un double clic sur un projet ouvre l'application. -->
+            <ProgId Id="TerrainForMaker.projet" Description="Projet de terrain" Icon="Executable" IconIndex="0">
+              <Extension Id="terrain">
+                <Verb Id="open" Command="Ouvrir" TargetFile="Executable" Argument="&quot;%1&quot;" />
+              </Extension>
+            </ProgId>
+          </Component>
+          <Component Id="Licences" Guid="*" Win64="yes">
+            <File Source="paquets\LICENCES.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Application" Level="1">
+      <ComponentRef Id="Programme" />
+      <ComponentRef Id="Licences" />
+    </Feature>
+  </Product>
+</Wix>
