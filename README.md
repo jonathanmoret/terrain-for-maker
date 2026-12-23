@@ -4,17 +4,18 @@
 
 ## État
 
-Étapes 1 et 2 sur 4 : modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter en STL.
+Étapes 1 à 3 sur 4 : modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter pour l'impression 3D, la découpe laser et le tracé.
 
 - Pinceaux : élever, abaisser, lisser, aplanir, bruit, terrasses et pente
 - Points et droites posés sur un plan, avec hauteur, rayon et courbe de diffusion
-- Ondes qui partent d'un point ou d'une droite : longueur d'onde, forme, atténuation ou amplification avec la distance
+- Ondes qui partent d'un point ou d'une droite : longueur d'onde, forme, atténuation ou amplification à chaque longueur d'onde
 - Relief généré (montagnes, collines, île), érosion par la pluie et éboulement, terrasses sur tout le terrain
 - Import d'une image PNG en niveaux de gris, 8 ou 16 bits
 - Hauteurs minimum et maximum, mesurées depuis le sol de départ, et étirement du relief entre les deux
+- Affichage en couleurs selon la hauteur, en niveaux de gris ou en couleur unie
 - Annulation et rétablissement
 - Fichier projet `.terrain`
-- Export STL fermé, avec une épaisseur réglable sous le point le plus bas
+- Exports STL, courbes de niveau, lignes parallèles et heightmap, avec un aperçu
 
 ## Utiliser
 
@@ -32,6 +33,19 @@
 Sur Mac, la touche Commande remplace Ctrl.
 
 Les points, les droites et les ondes forment une couche à part. Ils restent modifiables après des coups de pinceau, et les retirer ne touche pas au reste du relief.
+
+## Exporter
+
+Ctrl + E ouvre la fenêtre d'export. L'aperçu montre ce que contiendra le fichier.
+
+| Export | Contenu |
+| --- | --- |
+| STL | Une pièce fermée, avec une épaisseur réglable sous le point le plus bas. Les zones plates gardent peu de triangles, et le fichier ne s'éloigne jamais du relief de plus que l'écart toléré |
+| Courbes de niveau, SVG | Des couches à découper puis à empiler, dans un seul fichier ou un fichier par couche, ou une carte des courbes superposées. Repères au choix : contour de la couche suivante, numéro, deux trous de centrage |
+| Lignes parallèles, SVG | Des lignes dont l'écart est constant sur la surface du relief : vues de dessus, elles se serrent dans les pentes. Un multiplicateur de 1 à 100 exagère le relief |
+| Heightmap, PNG | Une image en niveaux de gris de 16 ou 8 bits |
+
+Les fichiers SVG sont à l'échelle 1, en millimètres. Le rouge `#ff0000` se découpe, le bleu `#0000ff` se grave.
 
 ## Compiler
 
@@ -57,6 +71,10 @@ Le test d'affichage dessine une image sans fenêtre. Il s'arrête sans échouer 
 | `src/limits.rs` | Les hauteurs limites |
 | `src/history.rs` | L'annulation |
 | `src/project.rs` | Le fichier projet |
-| `src/stl.rs` | L'export STL |
+| `src/stl.rs` | L'export STL et son maillage allégé |
+| `src/contour.rs`, `src/layers.rs` | Les courbes de niveau, les couches et leurs repères |
+| `src/hatch.rs` | Les lignes parallèles |
+| `src/heightmap.rs` | L'export PNG |
+| `src/drawing.rs`, `src/surface.rs` | Les tracés, le SVG et la surface à dessiner |
 | `src/render.rs`, `src/shader.wgsl` | L'affichage 3D |
 | `src/app/` | La fenêtre |

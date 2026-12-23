@@ -5,8 +5,12 @@ use glam::Vec2;
 use std::time::Instant;
 use terrain_for_maker::brush::{Brush, Tool};
 use terrain_for_maker::elements::{Bump, Effect, Element, Origin, Wave};
+use terrain_for_maker::heightmap::Heightmap;
+use terrain_for_maker::project::Project;
 use terrain_for_maker::relief::{Erosion, ErosionKind, Generator, Progress, terraces};
-use terrain_for_maker::{project::Project, stl};
+use terrain_for_maker::stl::Solid;
+use terrain_for_maker::surface::Surface;
+use terrain_for_maker::{hatch, layers};
 
 fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
     let start = Instant::now();
@@ -97,10 +101,31 @@ fn main() {
     let project = timed("ouvrir", || Project::load(&path)).unwrap();
     std::fs::remove_file(&path).unwrap();
 
-    let step = 3;
     let field = project.terrain.field();
-    timed("STL", || {
-        stl::write(field, 3.0, step, &mut std::io::sink(), &Default::default())
+    let solid = timed("STL, préparer", || Solid::new(field, 0.2, 3.0));
+    for tolerance in [0.0, 0.02, 0.05] {
+        let count = solid.triangle_count(tolerance);
+        println!("  écart de {tolerance} mm : {count} triangles");
+    }
+    timed("STL, écrire", || {
+        solid.write(0.02, &mut std::io::sink(), &Default::default())
+    })
+    .unwrap();
+    let surface = timed("surface", || Surface::new(field));
+    timed("couches", || {
+        layers::stack(surface.clone(), &Default::default())
+    });
+    for height_scale in [1.0, 10.0, 100.0] {
+        let settings = hatch::Settings {
+            height_scale,
+            ..Default::default()
+        };
+        let drawing = timed("lignes", || hatch::lines(surface.clone(), &settings));
+        let points = drawing.map(|d| d.paths.iter().map(|p| p.1.points.len()).sum::<usize>());
+        println!("  hauteurs x{height_scale} : {points:?} points");
+    }
+    timed("heightmap", || {
+        Heightmap::new(field, &Default::default()).write_png(std::io::sink())
     })
     .unwrap();
 }

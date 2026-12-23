@@ -593,8 +593,8 @@ fn effect_editor(ui: &mut egui::Ui, effect: &mut Effect) {
                     ui.selectable_value(&mut w.shape, shape, name);
                 }
             });
-            ui.label("Atténuation tous les 10 cm")
-                .on_hover_text("Une valeur négative amplifie l'onde avec la distance");
+            ui.label("Atténuation par longueur d'onde")
+                .on_hover_text("Part de la hauteur perdue à chaque longueur d'onde. Une valeur négative amplifie l'onde");
             percent_slider(ui, &mut w.damping, -1.0..=0.99);
             ui.label("Décalage")
                 .on_hover_text("0 % : une crête au départ. 50 % : un creux");
