@@ -1,0 +1,35 @@
+[package]
+name = "terrain-for-maker"
+version = "0.1.0"
+edition = "2024"
+description = "Éditeur de terrain multiplateforme pour l'impression 3D, le tracé, la découpe laser et l'export de heightmap"
+publish = false
+
+[lib]
+name = "terrain_for_maker"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+pollster = "0.4"
+rayon = "1.12"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zip = { version = "9.10", default-features = false, features = ["zstd"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Les dépendances sont optimisées même en développement : le rendu reste fluide.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"
