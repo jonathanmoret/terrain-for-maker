@@ -2851,6 +2851,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "glam",
+ "png",
  "pollster 0.4.0",
  "rayon",
  "rfd",

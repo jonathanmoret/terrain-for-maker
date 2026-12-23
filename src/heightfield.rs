@@ -1,6 +1,6 @@
 //! Le relief : une grille régulière de hauteurs, en millimètres.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
 /// Côté d'une tuile, en échantillons. Les tuiles servent à l'historique et
@@ -28,6 +28,10 @@ impl Rect {
 
     pub fn height(&self) -> usize {
         self.y1 - self.y0
+    }
+
+    pub fn overlaps(&self, other: Rect) -> bool {
+        self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
     }
 
     pub fn union(self, other: Rect) -> Rect {
@@ -126,6 +130,19 @@ impl Heightfield {
             x1: self.cols,
             y1: self.rows,
         }
+    }
+
+    /// Échantillons compris entre deux coins en millimètres, bords inclus.
+    pub fn rect_between(&self, lo_mm: Vec2, hi_mm: Vec2) -> Option<Rect> {
+        let lo = (lo_mm / self.spacing).floor().max(Vec2::ZERO);
+        let hi = (hi_mm / self.spacing).ceil() + 1.0;
+        let rect = Rect {
+            x0: lo.x as usize,
+            y0: lo.y as usize,
+            x1: (hi.x.max(0.0) as usize).min(self.cols),
+            y1: (hi.y.max(0.0) as usize).min(self.rows),
+        };
+        (rect.x0 < rect.x1 && rect.y0 < rect.y1).then_some(rect)
     }
 
     pub fn tile_cols(&self) -> usize {

@@ -5,6 +5,7 @@
 
 use eframe::wgpu;
 use glam::{Vec2, Vec3};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use terrain_for_maker::camera::Camera;
 use terrain_for_maker::heightfield::Heightfield;
 use terrain_for_maker::render::{Cursor, DEPTH_FORMAT, Scene, TerrainRenderer};
@@ -17,7 +18,17 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-fn gpu() -> Option<Gpu> {
+/// Une seule carte pour tous les tests, l'un après l'autre, comme dans
+/// l'application. Le pilote logiciel de Windows s'arrête parfois brutalement
+/// quand plusieurs s'ouvrent à la fois.
+fn gpu() -> Option<MutexGuard<'static, Gpu>> {
+    static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
+    let gpu = GPU.get_or_init(|| open_gpu().map(Mutex::new)).as_ref()?;
+    // Un test qui échoue n'empêche pas les suivants.
+    Some(gpu.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn open_gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         flags: Default::default(),
@@ -229,4 +240,33 @@ fn une_vue_rapprochee_du_plus_grand_terrain_reste_pleine() {
     s.grid_mm = Some(10.0);
     let pixels = image(&gpu, &field, &s);
     assert!(pixels.iter().all(|p| !is_background(p)));
+}
+
+#[test]
+fn la_vue_de_dessus_montre_tout_le_terrain_a_l_echelle() {
+    let Some(gpu) = gpu() else { return };
+    let field = hills();
+    let aspect = WIDTH as f32 / HEIGHT as f32;
+    let mut s = scene(&field);
+    s.camera = Camera::plan(field.width_mm(), field.depth_mm(), aspect);
+    let pixels = image(&gpu, &field, &s);
+    // Le terrain forme un rectangle plein, sans perspective.
+    let corner = |x: f32, y: f32| {
+        let p = s
+            .camera
+            .view_proj(aspect)
+            .project_point3(Vec3::new(x, y, 0.0));
+        Vec2::new(
+            (p.x + 1.0) * 0.5 * WIDTH as f32,
+            (1.0 - p.y) * 0.5 * HEIGHT as f32,
+        )
+    };
+    let (a, b) = (corner(0.0, field.depth_mm()), corner(field.width_mm(), 0.0));
+    for (i, p) in pixels.iter().enumerate() {
+        let at = Vec2::new((i as u32 % WIDTH) as f32, (i as u32 / WIDTH) as f32) + 0.5;
+        let inside = (at - a).min(b - at).min_element();
+        if inside.abs() > 1.5 {
+            assert_eq!(!is_background(p), inside > 0.0, "{at}");
+        }
+    }
 }

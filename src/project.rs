@@ -1,9 +1,11 @@
 //! Le fichier projet : une archive zip qui contient une description en JSON
-//! et les hauteurs brutes. Les futures couches (points, réglages d'export)
-//! s'ajouteront comme nouvelles entrées.
+//! (dimensions, limites, points, droites et ondes) et les hauteurs brutes de la
+//! couche sculptée.
 
+use crate::elements::Layer;
 use crate::heightfield::{Heightfield, MAX_SIDE_MM, MIN_SPACING_MM, samples_for};
 use crate::limits::Limits;
+use crate::terrain::Terrain;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -12,7 +14,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const EXTENSION: &str = "terrain";
 const FORMAT: &str = "terrain-for-maker";
-const VERSION: u32 = 1;
+/// La version 2 ajoute la couche d'éléments. Un projet qui n'en contient pas
+/// reste lisible par la première version de l'application.
+const VERSION: u32 = 2;
 const MANIFEST: &str = "projet.json";
 const HEIGHTS: &str = "hauteurs.f32";
 
@@ -45,22 +49,21 @@ struct Manifest {
     base_mm: f32,
     #[serde(default)]
     limits: Option<Limits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer: Option<Layer>,
 }
 
 pub struct Project {
-    pub field: Heightfield,
+    pub terrain: Terrain,
     /// Épaisseur de matière sous le point le plus bas.
     pub base_mm: f32,
-    /// Hauteurs à ne pas dépasser, si elles sont activées.
-    pub limits: Option<Limits>,
 }
 
 impl Project {
     pub fn new(width_mm: f32, depth_mm: f32, spacing: f32) -> Self {
         Self {
-            field: Heightfield::flat(width_mm, depth_mm, spacing),
+            terrain: Terrain::flat(width_mm, depth_mm, spacing),
             base_mm: 3.0,
-            limits: None,
         }
     }
 
@@ -68,19 +71,23 @@ impl Project {
         replace_file(path, |file| {
             let mut zip = ZipWriter::new(BufWriter::new(file));
             let options = SimpleFileOptions::default().compression_method(CompressionMethod::Zstd);
+            let field = self.terrain.field();
+            let layer = self.terrain.layer();
+            let layer = (!layer.elements.is_empty()).then(|| layer.clone());
             let manifest = Manifest {
                 format: FORMAT.into(),
-                version: VERSION,
-                cols: self.field.cols(),
-                rows: self.field.rows(),
-                spacing_mm: self.field.spacing(),
+                version: if layer.is_some() { VERSION } else { 1 },
+                cols: field.cols(),
+                rows: field.rows(),
+                spacing_mm: field.spacing(),
                 base_mm: self.base_mm,
-                limits: self.limits,
+                limits: self.terrain.limits(),
+                layer,
             };
             zip.start_file(MANIFEST, options)?;
             zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::from)?)?;
             zip.start_file(HEIGHTS, options)?;
-            for line in self.field.data().chunks(self.field.cols()) {
+            for line in self.terrain.sculpt().chunks(field.cols()) {
                 let bytes: Vec<u8> = line.iter().flat_map(|h| h.to_le_bytes()).collect();
                 zip.write_all(&bytes)?;
             }
@@ -94,7 +101,7 @@ impl Project {
         let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
         let mut json = Vec::new();
         zip.by_name(MANIFEST)?
-            .take(1 << 20)
+            .take(1 << 23)
             .read_to_end(&mut json)?;
         let m: Manifest =
             serde_json::from_slice(&json).map_err(|_| invalid("description illisible"))?;
@@ -114,6 +121,10 @@ impl Project {
         {
             return Err(invalid("dimensions hors limites"));
         }
+        let layer = m.layer.unwrap_or_default();
+        if !layer.is_valid() {
+            return Err(invalid("points illisibles"));
+        }
         let expected = m.cols * m.rows * 4;
         let mut bytes = Vec::with_capacity(expected);
         zip.by_name(HEIGHTS)?
@@ -132,9 +143,12 @@ impl Project {
             return Err(invalid("hauteurs illisibles"));
         }
         Ok(Self {
-            field: Heightfield::from_data(m.cols, m.rows, m.spacing_mm, data),
+            terrain: Terrain::new(
+                Heightfield::from_data(m.cols, m.rows, m.spacing_mm, data),
+                layer,
+                m.limits,
+            ),
             base_mm: m.base_mm,
-            limits: m.limits,
         })
     }
 }
@@ -164,35 +178,81 @@ pub fn replace_file<E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elements::{Bump, Combine, Curve, Effect, Element, Origin, Wave};
+    use glam::Vec2;
 
-    fn sample() -> Project {
+    fn sample(elements: Vec<Element>) -> Project {
         let (cols, rows) = (151, 101);
         let data = (0..cols * rows)
             .map(|i| (i as f32 * 0.01).sin() * 8.0)
             .collect();
+        let layer = Layer {
+            elements,
+            combine: Combine::Strongest,
+        };
+        let limits = Limits {
+            min_mm: -8.5,
+            max_mm: 9.0,
+        };
         Project {
-            field: Heightfield::from_data(cols, rows, 0.7, data),
+            terrain: Terrain::new(
+                Heightfield::from_data(cols, rows, 0.7, data),
+                layer,
+                Some(limits),
+            ),
             base_mm: 4.5,
-            limits: Some(Limits {
-                min_mm: -8.5,
-                max_mm: 9.0,
-            }),
         }
+    }
+
+    fn elements() -> Vec<Element> {
+        vec![
+            Element {
+                origin: Origin::Point([12.5, 30.0]),
+                effect: Effect::Bump(Bump {
+                    curve: Curve::Custom([1.0, 0.4, 0.6, 0.1]),
+                    ..Default::default()
+                }),
+            },
+            Element {
+                origin: Origin::line(Vec2::new(5.0, 5.0), Vec2::new(60.0, 41.0)),
+                effect: Effect::Wave(Wave {
+                    damping: -0.3,
+                    reach_mm: Some(35.0),
+                    ..Default::default()
+                }),
+            },
+        ]
     }
 
     #[test]
     fn a_project_survives_saving_and_loading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("île d'essai.terrain");
-        let p = sample();
+        let p = sample(elements());
         p.save(&path).unwrap();
         p.save(&path).unwrap(); // Le remplacement d'un fichier existant marche.
         let q = Project::load(&path).unwrap();
-        assert_eq!(p.field.data(), q.field.data());
-        assert_eq!((q.field.cols(), q.field.rows()), (151, 101));
-        assert_eq!((q.field.spacing(), q.base_mm), (0.7, 4.5));
-        assert_eq!(p.limits, q.limits);
+        let field = q.terrain.field();
+        assert_eq!(p.terrain.sculpt(), q.terrain.sculpt());
+        assert_eq!(p.terrain.layer(), q.terrain.layer());
+        assert_eq!(p.terrain.field().data(), field.data());
+        assert_eq!((field.cols(), field.rows()), (151, 101));
+        assert_eq!((field.spacing(), q.base_mm), (0.7, 4.5));
+        assert_eq!(p.terrain.limits(), q.terrain.limits());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_projects_with_elements_need_the_new_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.terrain");
+        for (elements, version) in [(Vec::new(), 1), (elements(), 2)] {
+            sample(elements).save(&path).unwrap();
+            let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_reader(zip.by_name(MANIFEST).unwrap()).unwrap();
+            assert_eq!(json["version"], version);
+        }
     }
 
     #[test]
@@ -211,7 +271,7 @@ mod tests {
     fn damaged_files_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.terrain");
-        sample().save(&path).unwrap();
+        sample(elements()).save(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
         assert!(Project::load(&path).is_err());
@@ -254,7 +314,7 @@ mod tests {
         zip.start_file(HEIGHTS, options).unwrap();
         zip.write_all(&[0; 16]).unwrap();
         zip.finish().unwrap();
-        assert_eq!(Project::load(&path).unwrap().limits, None);
+        assert_eq!(Project::load(&path).unwrap().terrain.limits(), None);
     }
 
     #[test]
@@ -265,8 +325,8 @@ mod tests {
             )
         };
         assert!(matches!(
-            with_manifest(&json(2, 10)),
-            Err(ProjectError::TooRecent(2))
+            with_manifest(&json(3, 10)),
+            Err(ProjectError::TooRecent(3))
         ));
         assert!(matches!(
             with_manifest(&json(1, 9_000_000)),
