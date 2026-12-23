@@ -113,7 +113,7 @@ jobs:
           path: target/capture.png
 
   publier:
-    name: Brouillon de version
+    name: Fichiers de la version
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [verifier, verifier-mac]
     runs-on: ubuntu-24.04
@@ -127,8 +127,9 @@ jobs:
           pattern: terrain-for-maker-*
           path: paquets-prets
           merge-multiple: true
-      # La version reste un brouillon : une personne la relit et la publie.
-      - name: Brouillon
+      # Une version déjà créée à la main reçoit les fichiers. Sinon, un
+      # brouillon attend qu'une personne le publie.
+      - name: Fichiers de la version
         env:
           GH_TOKEN: ${{ github.token }}
           ETIQUETTE: ${{ github.ref_name }}
@@ -138,5 +139,9 @@ jobs:
             echo "L'étiquette $ETIQUETTE ne correspond pas à la version de Cargo.toml."
             exit 1
           fi
-          gh release create "$ETIQUETTE" paquets-prets/* --draft --verify-tag \
-            --title "Terrain for Maker $version" --notes-file paquets/notes.md
+          if gh release view "$ETIQUETTE" >/dev/null 2>&1; then
+            gh release upload "$ETIQUETTE" paquets-prets/* --clobber
+          else
+            gh release create "$ETIQUETTE" paquets-prets/* --draft --verify-tag \
+              --title "Terrain for Maker $version" --notes-file paquets/notes.md
+          fi
