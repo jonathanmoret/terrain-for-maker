@@ -1,7 +1,7 @@
 //! Fenêtre d'export : réglages, aperçu, puis écriture des fichiers.
 
 use super::{EditorApp, Message, WARNING, number, parse_number};
-use crate::drawing::{Drawing, Ink};
+use crate::drawing::{Drawing, Ink, Path as Trace};
 use crate::heightfield::Heightfield;
 use crate::heightmap::{self, Heightmap};
 use crate::project;
@@ -93,13 +93,29 @@ enum Output {
         image: egui::ColorImage,
     },
     Sheets(Arc<Vec<Sheet>>),
+    /// Des lignes trop serrées pour être tracées.
+    TooDense,
     Image(Arc<Heightmap>, egui::ColorImage),
 }
 
 struct Sheet {
     drawing: Drawing,
-    /// Version allégée des traits pour l'écran, avec leur encadrement.
+    /// Version allégée des traits pour l'écran, en morceaux avec leur
+    /// encadrement.
     lines: Vec<(Ink, Vec<Vec2>, egui::Rect)>,
+    /// Le dessin entier en image, quand il a trop de traits pour les dessiner
+    /// un par un.
+    image: Option<egui::ColorImage>,
+}
+
+/// Agrandissement jusqu'où l'image d'un dessin chargé reste nette.
+const IMAGE_ZOOM: f32 = 2.0;
+
+fn ink_color(ink: Ink) -> Color32 {
+    match ink {
+        Ink::Engrave => Color32::from_rgb(30, 60, 230),
+        Ink::Cut => Color32::from_rgb(220, 20, 20),
+    }
 }
 
 impl Sheet {
@@ -109,19 +125,79 @@ impl Sheet {
         let lines = drawing
             .paths
             .par_iter()
-            .map(|(ink, path)| {
+            .flat_map_iter(|(ink, path)| {
                 let mut line = path.simplified(tolerance).points;
                 if path.closed {
                     line.extend(line.first().copied());
                 }
-                let (lo, hi) = path.bounds();
-                let bounds =
-                    egui::Rect::from_min_max(egui::pos2(lo.x, lo.y), egui::pos2(hi.x, hi.y));
-                (*ink, line, bounds)
+                // Des morceaux courts : seuls ceux qu'on voit sont dessinés.
+                let mut pieces = Vec::new();
+                let mut start = 0;
+                while start + 1 < line.len() {
+                    let end = (start + 100).min(line.len());
+                    let piece = Trace::open(line[start..end].to_vec());
+                    let (lo, hi) = piece.bounds();
+                    let corner = |p: Vec2| egui::pos2(p.x, p.y);
+                    let bounds = egui::Rect::from_min_max(corner(lo), corner(hi));
+                    pieces.push((*ink, piece.points, bounds));
+                    start = end - 1;
+                }
+                pieces
             })
-            .collect();
-        Self { drawing, lines }
+            .collect::<Vec<_>>();
+        let points: usize = lines.iter().map(|l| l.1.len()).sum();
+        let image = (points > 200_000).then(|| picture(&lines, drawing.size));
+        Self {
+            drawing,
+            lines,
+            image,
+        }
     }
+}
+
+/// Dessine tous les traits dans une image.
+fn picture(lines: &[(Ink, Vec<Vec2>, egui::Rect)], size: Vec2) -> egui::ColorImage {
+    const SIDE: f32 = 1400.0;
+    let scale = SIDE / size.max_element();
+    let (w, h) = (
+        (size.x * scale).ceil() as usize,
+        (size.y * scale).ceil() as usize,
+    );
+    let mut pixels = vec![Color32::WHITE; w * h];
+    for wanted in [Ink::Engrave, Ink::Cut] {
+        // Part de chaque pixel couverte par cette couleur.
+        let mut cover = vec![0.0f32; w * h];
+        for (_, line, _) in lines.iter().filter(|l| l.0 == wanted) {
+            for pair in line.windows(2) {
+                let flip = |p: Vec2| Vec2::new(p.x, size.y - p.y) * scale - 0.5;
+                let (a, b) = (flip(pair[0]), flip(pair[1]));
+                let steps = (b - a).abs().max_element().max(1e-3);
+                let count = steps.ceil() as usize;
+                // Un trait un peu épais : l'aperçu réduit ensuite l'image.
+                let weight = 1.8 * steps / count as f32;
+                for i in 0..count {
+                    let p = a.lerp(b, (i as f32 + 0.5) / count as f32).max(Vec2::ZERO);
+                    let (x, y) = (p.x as usize, p.y as usize);
+                    let t = p.fract();
+                    for (dx, dy, part) in [
+                        (0, 0, (1.0 - t.x) * (1.0 - t.y)),
+                        (1, 0, t.x * (1.0 - t.y)),
+                        (0, 1, (1.0 - t.x) * t.y),
+                        (1, 1, t.x * t.y),
+                    ] {
+                        if x + dx < w && y + dy < h {
+                            cover[(y + dy) * w + x + dx] += part * weight;
+                        }
+                    }
+                }
+            }
+        }
+        let ink = ink_color(wanted);
+        for (pixel, cover) in pixels.iter_mut().zip(cover) {
+            *pixel = pixel.lerp_to_gamma(ink, cover.min(1.0));
+        }
+    }
+    egui::ColorImage::new([w, h], pixels)
 }
 
 impl Request {
@@ -159,7 +235,10 @@ impl Request {
                     }
                 }
             }
-            Self::Hatch(settings) => sheets(vec![hatch::lines(snapshot.surface(), settings)]),
+            Self::Hatch(settings) => match hatch::lines(snapshot.surface(), settings) {
+                Some(drawing) => sheets(vec![drawing]),
+                None => Output::TooDense,
+            },
             Self::Heightmap(settings) => {
                 let map = Heightmap::new(&snapshot.field, settings);
                 Output::Image(Arc::new(map), thumbnail(&snapshot.field, settings))
@@ -363,7 +442,8 @@ impl EditorApp {
                             "Enregistrer…"
                         };
                         let button = egui::Button::new(name);
-                        choose = ui.add_enabled(ready.is_some(), button).clicked();
+                        let usable = ready.is_some_and(|r| !matches!(r.output, Output::TooDense));
+                        choose = ui.add_enabled(usable, button).clicked();
                         if ui.button("Annuler").clicked() {
                             ui.close();
                         }
@@ -449,6 +529,7 @@ impl EditorApp {
 
 fn write_file(output: &Output, mut out: impl Write, progress: &AtomicU32) -> io::Result<()> {
     match output {
+        Output::TooDense => Err(io::Error::other("les lignes sont trop serrées")),
         Output::Solid {
             solid,
             tolerance_mm,
@@ -661,6 +742,19 @@ fn hatch_settings(ui: &mut egui::Ui, export: &mut Exporter) {
             0.02,
             2,
         );
+        ui.label("Hauteurs multipliées par");
+        ui.add(
+            egui::DragValue::new(&mut s.height_scale)
+                .custom_parser(|text| parse_number(text.trim_start_matches(['×', 'x', 'X'])))
+                .range(1.0..=100.0)
+                .speed(0.1)
+                .max_decimals(1)
+                .prefix("×"),
+        )
+        .on_hover_text(
+            "Exagère le relief, pour cet export seulement : les lignes se serrent et se courbent plus",
+        );
+        ui.end_row();
         ui.label("Direction");
         ui.add(
             egui::DragValue::new(&mut s.angle_deg)
@@ -723,6 +817,13 @@ fn heightmap_settings(ui: &mut egui::Ui, export: &mut Exporter, snapshot: &Snaps
 /// Ce que contiendra le fichier.
 fn summary(ui: &mut egui::Ui, output: &Output) {
     match output {
+        Output::TooDense => {
+            ui.colored_label(
+                WARNING,
+                "Les lignes sont trop serrées pour être tracées. Augmentez l'écart ou le \
+                 lissage, ou réduisez le multiplicateur.",
+            );
+        }
         Output::Solid {
             solid, triangles, ..
         } => {
@@ -767,6 +868,19 @@ fn summary(ui: &mut egui::Ui, output: &Output) {
                 total(Ink::Engrave),
                 total(Ink::Cut)
             ));
+            // Écart moyen entre les traits, vu de dessus.
+            let engraved: f32 = sheets.iter().map(|s| s.drawing.length(Ink::Engrave)).sum();
+            let gap = size.element_product() * sheets.len() as f32 / engraved.max(1.0);
+            if gap < 0.15 {
+                ui.colored_label(
+                    WARNING,
+                    format!(
+                        "Les traits sont à {} mm l'un de l'autre en moyenne : ils risquent de se \
+                         toucher.",
+                        number(gap, 2)
+                    ),
+                );
+            }
         }
         Output::Image(map, _) => {
             ui.label(format!("{} × {} pixels", map.width, map.height));
@@ -789,6 +903,20 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Montre une image sur toute la feuille.
+fn whole_image(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    texture: &mut Option<egui::TextureHandle>,
+    image: &egui::ColorImage,
+    paper: egui::Rect,
+) {
+    let options = egui::TextureOptions::LINEAR;
+    let texture = texture.get_or_insert_with(|| ctx.load_texture("aperçu", image.clone(), options));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(texture.id(), paper, uv, Color32::WHITE);
 }
 
 /// Aperçu : la molette agrandit, un glissement déplace.
@@ -843,28 +971,30 @@ fn preview(ui: &mut egui::Ui, export: &mut Exporter, side: f32) {
     let place = |p: Vec2| rect.center() + egui::vec2(p.x - center.x, center.y - p.y) * scale;
     let paper = egui::Rect::from_two_pos(place(Vec2::ZERO), place(size));
     match &ready.output {
+        Output::TooDense => {}
         Output::Image(_, image) | Output::Solid { image, .. } => {
-            let texture = ready.texture.get_or_insert_with(|| {
-                ui.ctx()
-                    .load_texture("aperçu", image.clone(), egui::TextureOptions::LINEAR)
-            });
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            painter.image(texture.id(), paper, uv, Color32::WHITE);
+            whole_image(ui.ctx(), &painter, &mut ready.texture, image, paper);
         }
         Output::Sheets(sheets) => {
             painter.rect_filled(paper, 0.0, Color32::WHITE);
-            for (ink, line, bounds) in &sheets[export.sheet].lines {
+            let sheet = &sheets[export.sheet];
+            // Une seule texture suffit : une couche n'a jamais autant de traits.
+            let image = sheet.image.as_ref().filter(|_| sheets.len() == 1);
+            let lines = match image.filter(|_| view.zoom <= IMAGE_ZOOM) {
+                Some(image) => {
+                    whole_image(ui.ctx(), &painter, &mut ready.texture, image, paper);
+                    &[]
+                }
+                None => sheet.lines.as_slice(),
+            };
+            for (ink, line, bounds) in lines {
                 let corner = |p: egui::Pos2| place(Vec2::new(p.x, p.y));
                 let shown = egui::Rect::from_two_pos(corner(bounds.min), corner(bounds.max));
                 if !shown.expand(1.0).intersects(rect) {
                     continue;
                 }
-                let color = match ink {
-                    Ink::Engrave => Color32::from_rgb(30, 60, 230),
-                    Ink::Cut => Color32::from_rgb(220, 20, 20),
-                };
                 let points = line.iter().map(|&p| place(p)).collect();
-                painter.line(points, egui::Stroke::new(1.0, color));
+                painter.line(points, egui::Stroke::new(1.0, ink_color(*ink)));
             }
         }
     }

@@ -115,7 +115,15 @@ fn main() {
     timed("couches", || {
         layers::stack(surface.clone(), &Default::default())
     });
-    timed("lignes", || hatch::lines(surface, &Default::default()));
+    for height_scale in [1.0, 10.0, 100.0] {
+        let settings = hatch::Settings {
+            height_scale,
+            ..Default::default()
+        };
+        let drawing = timed("lignes", || hatch::lines(surface.clone(), &settings));
+        let points = drawing.map(|d| d.paths.iter().map(|p| p.1.points.len()).sum::<usize>());
+        println!("  hauteurs x{height_scale} : {points:?} points");
+    }
     timed("heightmap", || {
         Heightmap::new(field, &Default::default()).write_png(std::io::sink())
     })

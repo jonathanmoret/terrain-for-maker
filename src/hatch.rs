@@ -8,6 +8,9 @@ use glam::Vec2;
 use rayon::prelude::*;
 
 const TOLERANCE_MM: f32 = 0.02;
+/// Points calculés au plus de chaque côté du départ. Au-delà, les lignes se
+/// touchent et le fichier devient inutilisable.
+const MAX_POINTS: usize = 10_000_000;
 
 /// Endroit où une ligne reste droite. Les autres se décalent à partir d'elle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +23,9 @@ pub enum Start {
 pub struct Settings {
     /// Écart mesuré sur la surface.
     pub spacing_mm: f32,
+    /// Multiplie les hauteurs avant de mesurer l'écart, pour exagérer le
+    /// relief.
+    pub height_scale: f32,
     /// Direction des lignes : 0 de gauche à droite, 90 du bas vers le haut.
     pub angle_deg: f32,
     pub start: Start,
@@ -33,6 +39,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             spacing_mm: 2.0,
+            height_scale: 1.0,
             angle_deg: 0.0,
             start: Start::Middle,
             smooth_mm: 1.0,
@@ -47,22 +54,27 @@ struct Crossings {
     /// Distance au départ, vue de dessus, de chaque ligne sur le terrain.
     at: Vec<f32>,
     /// Fin de la coupe, vue de dessus et mesurée sur la surface.
-    end: (f32, f32),
+    end: (f32, f64),
 }
 
 impl Crossings {
     /// Distance au départ de la ligne `k`. Hors du terrain, le sol est plat.
     fn line(&self, k: usize, first: f32, spacing: f32) -> f32 {
-        self.at
-            .get(k)
-            .copied()
-            .unwrap_or(self.end.0 + first + k as f32 * spacing - self.end.1)
+        self.at.get(k).copied().unwrap_or_else(|| {
+            let beyond = first as f64 + k as f64 * spacing as f64 - self.end.1;
+            self.end.0 + beyond as f32
+        })
     }
 }
 
-pub fn lines(surface: Surface, settings: &Settings) -> Drawing {
+/// Trace les lignes, ou rien si elles sont trop nombreuses.
+pub fn lines(surface: Surface, settings: &Settings) -> Option<Drawing> {
     let size = surface.size();
-    let surface = surface.smoothed(settings.smooth_mm);
+    let mut surface = surface.smoothed(settings.smooth_mm);
+    if settings.height_scale != 1.0 {
+        let heights = surface.grid.data.par_iter_mut();
+        heights.for_each(|h| *h *= settings.height_scale);
+    }
     let along = Vec2::from_angle(settings.angle_deg.to_radians());
     let across = along.perp();
     let center = size * 0.5;
@@ -72,6 +84,8 @@ pub fn lines(surface: Surface, settings: &Settings) -> Drawing {
     let fine = surface.step.min_element();
     let columns = (2.0 * half_along / (settings.spacing_mm * 0.25).clamp(fine, 0.5)).ceil();
     let position = |i: usize| (i as f32 / columns * 2.0 - 1.0) * half_along;
+
+    let most = MAX_POINTS / (columns as usize + 1);
 
     // Du milieu vers chaque côté, ou d'un bord à l'autre.
     let sides: &[(f32, f32, f32)] = match settings.start {
@@ -87,14 +101,16 @@ pub fn lines(surface: Surface, settings: &Settings) -> Drawing {
             half_across
         };
         let first = offset * settings.spacing_mm;
-        let crossings: Vec<Crossings> = (0..=columns as usize)
+        let crossings: Option<Vec<Crossings>> = (0..=columns as usize)
             .into_par_iter()
             .map(|i| {
                 let from = center + along * position(i) + across * start;
                 let toward = across * direction;
-                cross(&surface, from, toward, length, first, settings.spacing_mm)
+                let spacing = settings.spacing_mm;
+                cross(&surface, from, toward, length, first, spacing, most)
             })
             .collect();
+        let crossings = crossings?;
         let count = crossings.iter().map(|c| c.at.len()).max().unwrap_or(0);
         lines.extend((0..count).map(|k| {
             let points = crossings
@@ -129,10 +145,11 @@ pub fn lines(surface: Surface, settings: &Settings) -> Drawing {
     if settings.frame {
         paths.push((Ink::Cut, Path::rectangle(size)));
     }
-    Drawing { size, paths }
+    Some(Drawing { size, paths })
 }
 
-/// Avance sur la surface et note chaque multiple de l'écart.
+/// Avance sur la surface et note chaque multiple de l'écart, `most` fois au
+/// plus.
 fn cross(
     surface: &Surface,
     from: Vec2,
@@ -140,13 +157,16 @@ fn cross(
     length: f32,
     first: f32,
     spacing: f32,
-) -> Crossings {
+    most: usize,
+) -> Option<Crossings> {
     let size = surface.size();
     let steps = (length / surface.step.min_element()).ceil().max(1.0) as usize;
     let step = length / steps as f32;
     let inside = |p: Vec2| p.cmpge(Vec2::splat(-1e-3)).all() && p.cmple(size + 1e-3).all();
     let mut at = Vec::new();
-    let mut walked = 0.0f32;
+    // Une longue marche en petits pas demande plus de précision.
+    let mut walked = 0.0f64;
+    let target = |k: usize| first as f64 + k as f64 * spacing as f64;
     let mut before = None;
     if first <= 0.0 {
         at.push(0.0);
@@ -159,19 +179,22 @@ fn cross(
                 (Some(a), Some(b)) => b - a,
                 _ => 0.0f32,
             };
-            let part = step.hypot(rise);
-            while first + at.len() as f32 * spacing <= walked + part {
-                let missing = first + at.len() as f32 * spacing - walked;
-                at.push(((i - 1) as f32 + missing / part) * step);
+            let part = step.hypot(rise) as f64;
+            while target(at.len()) <= walked + part {
+                if at.len() >= most {
+                    return None;
+                }
+                let missing = (target(at.len()) - walked) / part;
+                at.push(((i - 1) as f32 + missing as f32) * step);
             }
             walked += part;
         }
         before = height;
     }
-    Crossings {
+    Some(Crossings {
         at,
         end: (length, walked),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -203,7 +226,7 @@ mod tests {
                 start,
                 ..settings(5.0, 0.0)
             };
-            let d = lines(surface(|_, _| 7.0), &s);
+            let d = lines(surface(|_, _| 7.0), &s).unwrap();
             assert!((19..=21).contains(&d.paths.len()), "{}", d.paths.len());
             for (i, (_, p)) in d.paths.iter().enumerate() {
                 assert_eq!(p.points.len(), 2);
@@ -218,7 +241,7 @@ mod tests {
     fn a_steep_slope_brings_the_lines_closer_seen_from_above() {
         // Pente de 60° : 5 mm sur la surface font 2,5 mm vus de dessus.
         let slope = 60f32.to_radians().tan();
-        let d = lines(surface(|_, y| y * slope), &settings(5.0, 0.0));
+        let d = lines(surface(|_, y| y * slope), &settings(5.0, 0.0)).unwrap();
         let y: Vec<f32> = d.paths.iter().map(|p| p.1.points[0].y).collect();
         for pair in y.windows(2) {
             assert!((pair[1] - pair[0] - 2.5).abs() < 0.01, "{pair:?}");
@@ -230,7 +253,7 @@ mod tests {
         let hill =
             |x: f32, y: f32| 25.0 * (-((x - 50.0).powi(2) + (y - 50.0).powi(2)) / 400.0).exp();
         let s = surface(hill);
-        let d = lines(s.clone(), &settings(3.0, 0.0));
+        let d = lines(s.clone(), &settings(3.0, 0.0)).unwrap();
         // Coupe au milieu : la longueur de surface entre deux lignes.
         let mut y: Vec<f32> = d
             .paths
@@ -256,12 +279,41 @@ mod tests {
     }
 
     #[test]
+    fn a_height_multiplier_brings_the_lines_closer() {
+        // Pente de 1 pour 10, multipliée par 20 : 2 pour 1.
+        let gentle = |scale| Settings {
+            height_scale: scale,
+            ..settings(5.0, 0.0)
+        };
+        for (scale, gap) in [(1.0, 5.0 / 1.01f32.sqrt()), (20.0, 5.0 / 5f32.sqrt())] {
+            let d = lines(surface(|_, y| y * 0.1), &gentle(scale)).unwrap();
+            let y: Vec<f32> = d.paths.iter().map(|p| p.1.points[0].y).collect();
+            for pair in y.windows(2) {
+                assert!((pair[1] - pair[0] - gap).abs() < 0.01, "{pair:?} {gap}");
+            }
+        }
+        // Un sol plat reste le même.
+        let flat = |scale| lines(surface(|_, _| 7.0), &gentle(scale));
+        assert_eq!(flat(1.0), flat(100.0));
+    }
+
+    #[test]
+    fn too_many_lines_are_refused() {
+        let s = Settings {
+            height_scale: 100.0,
+            ..settings(0.2, 0.0)
+        };
+        assert!(lines(surface(|_, y| y * 5.0), &s).is_none());
+    }
+
+    #[test]
     fn turned_lines_stay_on_the_terrain() {
         for angle in [30.0, 45.0, 90.0, 135.0] {
             let d = lines(
                 surface(|x, y| (x * 0.2).sin() * y * 0.05),
                 &settings(4.0, angle),
-            );
+            )
+            .unwrap();
             let area = d.length(Ink::Engrave) * 4.0;
             assert!((9_000.0..13_000.0).contains(&area), "{angle} {area}");
             for p in d.paths.iter().flat_map(|p| &p.1.points) {

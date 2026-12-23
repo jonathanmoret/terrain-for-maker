@@ -42,7 +42,7 @@ Ctrl + E ouvre la fenêtre d'export. L'aperçu montre ce que contiendra le fichi
 | --- | --- |
 | STL | Une pièce fermée, avec une épaisseur réglable sous le point le plus bas. Les zones plates gardent peu de triangles, et le fichier ne s'éloigne jamais du relief de plus que l'écart toléré |
 | Courbes de niveau, SVG | Des couches à découper puis à empiler, dans un seul fichier ou un fichier par couche, ou une carte des courbes superposées. Repères au choix : contour de la couche suivante, numéro, deux trous de centrage |
-| Lignes parallèles, SVG | Des lignes dont l'écart est constant sur la surface du relief : vues de dessus, elles se serrent dans les pentes |
+| Lignes parallèles, SVG | Des lignes dont l'écart est constant sur la surface du relief : vues de dessus, elles se serrent dans les pentes. Un multiplicateur de 1 à 100 exagère le relief |
 | Heightmap, PNG | Une image en niveaux de gris de 16 ou 8 bits |
 
 Les fichiers SVG sont à l'échelle 1, en millimètres. Le rouge `#ff0000` se découpe, le bleu `#0000ff` se grave.
