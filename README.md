@@ -11,7 +11,8 @@
 - Ondes qui partent d'un point ou d'une droite : longueur d'onde, forme, atténuation ou amplification à chaque longueur d'onde
 - Relief généré (montagnes, collines, île), érosion par la pluie et éboulement, terrasses sur tout le terrain
 - Import d'une image PNG en niveaux de gris, 8 ou 16 bits
-- Hauteurs minimum et maximum, mesurées depuis le sol de départ, et étirement du relief entre les deux
+- Hauteurs minimum et maximum, mesurées depuis le sol de départ
+- Interpolation de tout le relief entre deux nouvelles hauteurs, par exemple de -8 à 10 mm vers 0 à 40 mm
 - Affichage en couleurs selon la hauteur, en niveaux de gris ou en couleur unie
 - Annulation et rétablissement
 - Fichier projet `.terrain`

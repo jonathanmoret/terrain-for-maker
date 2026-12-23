@@ -536,14 +536,17 @@ fn clip_line(a: Vec2, b: Vec2, size: Vec2) -> Option<(Vec2, Vec2)> {
 }
 
 fn height_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
-    ui.add(
+    let response = ui.add(
         egui::Slider::new(value, range)
             .clamping(egui::SliderClamping::Never)
             .custom_parser(parse_number)
             .fixed_decimals(1)
             .suffix(" mm"),
     );
-    *value = value.clamp(-MAX_HEIGHT_MM, MAX_HEIGHT_MM);
+    // Sans geste, une hauteur interpolée au-delà reste telle quelle.
+    if response.changed() {
+        *value = value.clamp(-MAX_HEIGHT_MM, MAX_HEIGHT_MM);
+    }
 }
 
 fn effect_editor(ui: &mut egui::Ui, effect: &mut Effect) {

@@ -1,8 +1,10 @@
 //! Annulation et rétablissement. Une étape garde les seules tuiles modifiées
-//! de la couche sculptée, et la couche d'éléments si elle a changé.
+//! de la couche sculptée, la couche d'éléments et les limites si elles ont
+//! changé.
 
 use crate::elements::Layer;
 use crate::heightfield::{Heightfield, Rect, TILE};
+use crate::limits::Limits;
 use std::collections::{HashMap, VecDeque};
 
 /// Mémoire maximale gardée pour l'annulation.
@@ -12,6 +14,8 @@ const DEFAULT_BUDGET_BYTES: usize = 1 << 30;
 pub struct Step {
     pub tiles: HashMap<(usize, usize), Vec<f32>>,
     pub layer: Option<Layer>,
+    /// Limites d'avant, si l'étape les a changées.
+    pub limits: Option<Option<Limits>>,
 }
 
 impl Step {

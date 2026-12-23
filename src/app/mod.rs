@@ -12,6 +12,7 @@ use crate::heightfield::{
 use crate::limits::{Limits, MIN_GAP_MM};
 use crate::project::{self, Project, ProjectError};
 use crate::render::{Cursor, Palette, Scene, TerrainRenderer};
+use crate::terrain::limits_after;
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use eframe::{egui_wgpu, wgpu};
 use glam::{Vec2, Vec3};
@@ -140,6 +141,8 @@ pub struct EditorApp {
     show_grid: bool,
 
     new_dialog: Option<NewTerrain>,
+    /// Nouvelles hauteurs extrêmes, quand leur fenêtre est ouverte.
+    remap_dialog: Option<Limits>,
     export: export::Exporter,
     confirm: Option<Pending>,
     show_help: bool,
@@ -191,6 +194,7 @@ impl EditorApp {
             palette: Palette::Heights,
             show_grid: true,
             new_dialog: None,
+            remap_dialog: None,
             export: Default::default(),
             confirm: None,
             show_help: false,
@@ -409,6 +413,7 @@ impl EditorApp {
 
     fn modal_open(&self) -> bool {
         self.new_dialog.is_some()
+            || self.remap_dialog.is_some()
             || self.export.is_open()
             || self.confirm.is_some()
             || self.error.is_some()
@@ -516,6 +521,10 @@ impl EditorApp {
                 }
                 if item(ui, "Rétablir", Some(&REDO), self.project.terrain.can_redo()) {
                     self.redo();
+                }
+                ui.separator();
+                if item(ui, "Changer les hauteurs…", None, self.can_remap()) {
+                    self.open_remap();
                 }
             });
             ui.menu_button("Affichage", |ui| {
@@ -673,6 +682,14 @@ impl EditorApp {
             row("Point haut", format!("{} mm", number(hi, 1)));
             row("Dénivelé", format!("{} mm", number(hi - lo, 1)));
         });
+        if ui
+            .add_enabled(self.can_remap(), egui::Button::new("Changer les hauteurs…"))
+            .on_hover_text("Interpole tout le relief entre deux nouvelles hauteurs")
+            .on_disabled_hover_text("Le terrain est plat : il n'y a rien à interpoler.")
+            .clicked()
+        {
+            self.open_remap();
+        }
         ui.add_space(4.0);
         self.limits_panel(ui);
         ui.add_space(4.0);
@@ -738,20 +755,6 @@ impl EditorApp {
         let (lo, hi) = self.project.terrain.field().min_max();
         if !limits.contains((lo, hi)) {
             ui.colored_label(WARNING, "Le relief actuel dépasse ces limites.");
-        }
-        let stretch = ui
-            .add_enabled(
-                hi - lo >= 1e-4,
-                egui::Button::new("Étirer le relief entre les deux"),
-            )
-            .on_hover_text(
-                "Le point bas arrive au minimum, le point haut au maximum. S'annule avec Ctrl+Z.",
-            )
-            .on_disabled_hover_text("Le terrain est plat : il n'y a rien à étirer.");
-        if stretch.clicked() {
-            self.end_stroke();
-            let dirty = self.project.terrain.stretch(limits);
-            self.changed(dirty);
         }
     }
 
@@ -983,6 +986,7 @@ impl EditorApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.new_terrain_dialog(ctx);
+        self.remap_heights_dialog(ctx);
         self.export_dialog(ctx);
         self.import_dialog(ctx);
         self.job_dialog(ctx);
@@ -1069,6 +1073,100 @@ impl EditorApp {
             if modal.should_close() {
                 self.error = None;
             }
+        }
+    }
+
+    fn can_remap(&self) -> bool {
+        let (lo, hi) = self.project.terrain.field().min_max();
+        hi - lo >= 1e-4
+    }
+
+    fn open_remap(&mut self) {
+        self.end_stroke();
+        // Les limites réglées sont souvent les hauteurs voulues.
+        let (min_mm, max_mm) = self.project.terrain.field().min_max();
+        let tenth = |v: f32| (v * 10.0).round() / 10.0;
+        self.remap_dialog = Some(self.project.terrain.limits().unwrap_or(Limits {
+            min_mm: tenth(min_mm),
+            max_mm: tenth(max_mm).max(tenth(min_mm) + MIN_GAP_MM),
+        }));
+    }
+
+    fn remap_heights_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut target) = self.remap_dialog else {
+            return;
+        };
+        let (lo, hi) = self.project.terrain.field().min_max();
+        let limits = self.project.terrain.limits();
+        let mut apply = false;
+        let modal = egui::Modal::new(egui::Id::unique("hauteurs")).show(ctx, |ui| {
+            ui.set_max_width(340.0);
+            ui.heading("Changer les hauteurs");
+            ui.label("Tout le relief est interpolé entre les nouvelles hauteurs.");
+            ui.add_space(4.0);
+            egui::Grid::new("hauteurs")
+                .num_columns(3)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    ui.weak("Actuelle");
+                    ui.weak("Nouvelle");
+                    ui.end_row();
+                    let mut row = |name: &str, now: f32, value: &mut f32, range| {
+                        ui.label(name);
+                        ui.label(format!("{} mm", number(now, 1)));
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .custom_parser(parse_number)
+                                .range(range)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                    };
+                    let floor = target.min_mm + MIN_GAP_MM;
+                    row("Point haut", hi, &mut target.max_mm, floor..=LIMIT_RANGE_MM);
+                    let ceiling = target.max_mm - MIN_GAP_MM;
+                    row(
+                        "Point bas",
+                        lo,
+                        &mut target.min_mm,
+                        -LIMIT_RANGE_MM..=ceiling,
+                    );
+                });
+            ui.add_space(4.0);
+            let scale = (target.max_mm - target.min_mm) / (hi - lo).max(1e-4);
+            ui.label(format!("Dénivelé multiplié par {}", number(scale, 2)));
+            ui.weak("0 mm = sol de départ");
+            let moved = limits.map(|l| limits_after(l, (lo, hi), target));
+            if let Some(l) = moved.filter(|_| moved != limits) {
+                ui.colored_label(
+                    WARNING,
+                    format!(
+                        "Les limites de hauteur iront de {} à {} mm.",
+                        number(l.min_mm, 1),
+                        number(l.max_mm, 1)
+                    ),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Appliquer").clicked() {
+                    apply = true;
+                    ui.close();
+                }
+                if ui.button("Annuler").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        self.remap_dialog = (!modal.should_close()).then_some(target);
+        if apply {
+            let dirty = self.project.terrain.remap(target);
+            self.changed(dirty);
+            self.last_limits = self.project.terrain.limits().unwrap_or(self.last_limits);
+            self.status = "Hauteurs changées. Ctrl+Z pour revenir en arrière.".into();
         }
     }
 

@@ -141,9 +141,11 @@ impl Terrain {
         Some(rect)
     }
 
-    /// Étire tout le relief : son point bas arrive au minimum et son point
-    /// haut au maximum. Les éléments suivent. Sans effet sur un terrain plat.
-    pub fn stretch(&mut self, limits: Limits) -> Option<Rect> {
+    /// Interpole toutes les hauteurs : le point bas du terrain arrive au
+    /// minimum de `target` et son point haut au maximum. Les éléments suivent,
+    /// et une limite qui empêcherait d'atteindre ces hauteurs se déplace. Sans
+    /// effet sur un terrain plat.
+    pub fn remap(&mut self, target: Limits) -> Option<Rect> {
         self.commit();
         let (lo, hi) = self.field.min_max();
         if hi - lo < 1e-4 {
@@ -152,15 +154,20 @@ impl Terrain {
         let rect = self.field.full_rect();
         let mut step = Step::default();
         step.record(&self.field, &self.sculpt, rect);
-        let scale = (limits.max_mm - limits.min_mm) / (hi - lo);
+        let scale = (target.max_mm - target.min_mm) / (hi - lo);
         self.sculpt
             .par_iter_mut()
-            .for_each(|h| *h = limits.min_mm + (*h - lo) * scale);
+            .for_each(|h| *h = target.min_mm + (*h - lo) * scale);
         if !self.layer.elements.is_empty() {
             step.layer = Some(self.layer.clone());
             for e in &mut self.layer.elements {
                 e.effect.scale(scale);
             }
+        }
+        let limits = self.limits.map(|l| limits_after(l, (lo, hi), target));
+        if limits != self.limits {
+            step.limits = Some(self.limits);
+            self.limits = limits;
         }
         self.compose(rect);
         self.history.push(step);
@@ -290,6 +297,9 @@ impl Terrain {
             accumulate(&mut dirty, layer.difference(&self.layer, &self.field));
             std::mem::swap(layer, &mut self.layer);
         }
+        if let Some(limits) = &mut step.limits {
+            std::mem::swap(limits, &mut self.limits);
+        }
         if let Some(rect) = dirty {
             self.compose(rect);
         }
@@ -324,6 +334,27 @@ impl Terrain {
                 },
             );
         self.field.refresh_bounds(rect);
+    }
+}
+
+/// Limites à garder quand le relief passe de `range` à `target`. Une limite
+/// se déplace si le relief la dépasserait, ou si elle retenait déjà un sommet
+/// ou un creux : il doit s'arrêter à la même forme.
+pub fn limits_after(limits: Limits, range: (f32, f32), target: Limits) -> Limits {
+    const NEAR: f32 = 1e-3;
+    let held_low = range.0 <= limits.min_mm + NEAR;
+    let held_high = range.1 >= limits.max_mm - NEAR;
+    Limits {
+        min_mm: if held_low || target.min_mm < limits.min_mm {
+            target.min_mm
+        } else {
+            limits.min_mm
+        },
+        max_mm: if held_high || target.max_mm > limits.max_mm {
+            target.max_mm
+        } else {
+            limits.max_mm
+        },
     }
 }
 
@@ -436,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn stretching_moves_points_too_and_is_undone() {
+    fn remapping_moves_points_too_and_is_undone() {
         let mut t = Terrain::flat(100.0, 100.0, 1.0);
         t.edit_layer(|l| l.elements.push(hill(50.0, 50.0, 20.0)));
         t.commit();
@@ -445,7 +476,7 @@ mod tests {
             min_mm: -5.0,
             max_mm: 30.0,
         };
-        t.stretch(limits);
+        t.remap(limits);
         let (lo, hi) = t.field().min_max();
         assert!((lo + 5.0).abs() < 1e-4 && (hi - 30.0).abs() < 1e-4);
         let Effect::Bump(bump) = t.layer().elements[0].effect else {
@@ -455,7 +486,58 @@ mod tests {
         t.undo();
         assert!(close(t.field().data(), &before));
         let mut flat = Terrain::flat(100.0, 100.0, 1.0);
-        assert!(flat.stretch(limits).is_none());
+        assert!(flat.remap(limits).is_none());
+    }
+
+    #[test]
+    fn remapping_is_linear_everywhere() {
+        // De -8 à 10 mm vers 0 à 40 mm.
+        let data = (0..101 * 101)
+            .map(|i| -8.0 + 18.0 * (i % 101) as f32 / 100.0)
+            .collect();
+        let field = Heightfield::from_data(101, 101, 1.0, data);
+        let mut t = Terrain::new(field, Layer::default(), None);
+        t.remap(Limits {
+            min_mm: 0.0,
+            max_mm: 40.0,
+        });
+        for x in 0..101 {
+            assert!((t.field().get(x, 7) - 0.4 * x as f32).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn remapping_reaches_its_target_despite_the_limits() {
+        let limits = |min_mm, max_mm| Limits { min_mm, max_mm };
+        for (start, target, after) in [
+            // Un sommet retenu par la limite garde sa forme.
+            (limits(-5.0, 10.0), limits(0.0, 6.0), limits(-5.0, 6.0)),
+            // Le relief dépasserait les limites.
+            (limits(-5.0, 30.0), limits(-9.0, 50.0), limits(-9.0, 50.0)),
+            // Rien ne gêne : les limites restent.
+            (limits(-5.0, 30.0), limits(1.0, 25.0), limits(-5.0, 30.0)),
+        ] {
+            let mut t = Terrain::flat(100.0, 100.0, 1.0);
+            t.set_limits(Some(start));
+            t.edit_layer(|l| l.elements.push(hill(50.0, 50.0, 20.0)));
+            t.commit();
+            let before = t.field().data().to_vec();
+            let (lo, hi) = t.field().min_max();
+            t.remap(target);
+            assert_eq!(t.limits(), Some(after));
+            let scale = (target.max_mm - target.min_mm) / (hi - lo);
+            let expected: Vec<f32> = before
+                .iter()
+                .map(|h| target.min_mm + (h - lo) * scale)
+                .collect();
+            assert!(close(t.field().data(), &expected));
+            t.undo();
+            assert_eq!(t.limits(), Some(start));
+            assert!(close(t.field().data(), &before));
+            t.redo();
+            assert_eq!(t.limits(), Some(after));
+            assert!(close(t.field().data(), &expected));
+        }
     }
 
     #[test]
