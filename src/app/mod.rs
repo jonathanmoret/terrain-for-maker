@@ -1,6 +1,7 @@
 //! La fenêtre : menus, réglages, vue 3D et gestes de la souris.
 
 mod elements;
+mod export;
 mod relief;
 
 use crate::brush::{Brush, Falloff, Stroke, Tip, Tool};
@@ -11,14 +12,11 @@ use crate::heightfield::{
 use crate::limits::{Limits, MIN_GAP_MM};
 use crate::project::{self, Project, ProjectError};
 use crate::render::{Cursor, Scene, TerrainRenderer};
-use crate::stl;
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use eframe::{egui_wgpu, wgpu};
 use glam::{Vec2, Vec3};
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
@@ -90,6 +88,7 @@ enum Message {
     OpenFile(PathBuf),
     SaveTo(PathBuf, Option<Pending>),
     ExportTo(PathBuf),
+    ExportComputed(export::Computed),
     Exported(Result<PathBuf, String>),
     OpenImage(PathBuf),
     Job(relief::Outcome),
@@ -141,7 +140,7 @@ pub struct EditorApp {
     show_grid: bool,
 
     new_dialog: Option<NewTerrain>,
-    export_step: Option<usize>,
+    export: export::Exporter,
     confirm: Option<Pending>,
     show_help: bool,
     error: Option<String>,
@@ -149,7 +148,6 @@ pub struct EditorApp {
     /// Titre actuel de la fenêtre.
     title: String,
     quitting: bool,
-    exporting: Option<Arc<AtomicU32>>,
     tx: Sender<Message>,
     rx: Receiver<Message>,
 }
@@ -193,14 +191,13 @@ impl EditorApp {
             height_colors: true,
             show_grid: true,
             new_dialog: None,
-            export_step: None,
+            export: Default::default(),
             confirm: None,
             show_help: false,
             error: None,
             status: "Cliquez sur le terrain pour l'élever.".into(),
             title: String::new(),
             quitting: false,
-            exporting: None,
             tx,
             rx,
         };
@@ -310,38 +307,17 @@ impl EditorApp {
         });
     }
 
-    fn export_to(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let Some(step) = self.export_step.take() else {
-            return;
-        };
-        self.end_stroke();
-        let progress = Arc::new(AtomicU32::new(0));
-        self.exporting = Some(progress.clone());
-        let field = self.project.terrain.field().clone();
-        let base = self.project.base_mm;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = project::replace_file(&path, |file| {
-                let mut out = BufWriter::with_capacity(1 << 20, file);
-                stl::write(&field, base, step, &mut out, &progress)
-            });
-            let _ = tx.send(Message::Exported(
-                result.map(|()| path).map_err(|e| e.to_string()),
-            ));
-            ctx.request_repaint();
-        });
-    }
-
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::OpenFile(path) => self.open(&path),
                 Message::SaveTo(path, then) => self.save_to(ctx, path, then),
                 Message::ExportTo(path) => self.export_to(ctx, path),
+                Message::ExportComputed(computed) => self.export_computed(computed),
                 Message::Exported(result) => {
-                    self.exporting = None;
+                    self.export.progress = None;
                     match result {
-                        Ok(path) => self.status = format!("STL exporté : {}", path.display()),
+                        Ok(path) => self.status = format!("Export terminé : {}", path.display()),
                         Err(e) => self.error = Some(format!("Export impossible : {e}.")),
                     }
                 }
@@ -433,7 +409,7 @@ impl EditorApp {
 
     fn modal_open(&self) -> bool {
         self.new_dialog.is_some()
-            || self.export_step.is_some()
+            || self.export.is_open()
             || self.confirm.is_some()
             || self.error.is_some()
             || self.show_help
@@ -459,7 +435,7 @@ impl EditorApp {
         } else if pressed(&OPEN) {
             self.request(ctx, Pending::Open);
         } else if pressed(&EXPORT) {
-            self.start_export();
+            self.start_export(None);
         }
         let key = |key| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key));
         if key(Key::V) {
@@ -481,15 +457,6 @@ impl EditorApp {
                 }
             }
             Mode::Relief => {}
-        }
-    }
-
-    fn start_export(&mut self) {
-        if self.exporting.is_none() {
-            // Maille proposée : la plus fine qui garde un fichier raisonnable.
-            let field = self.project.terrain.field();
-            let step = (1..).find(|&s| stl::triangle_count(field, s) <= 4_000_000);
-            self.export_step = step;
         }
     }
 
@@ -525,14 +492,19 @@ impl EditorApp {
                     self.save(&ctx, true, None);
                 }
                 ui.separator();
-                if item(
-                    ui,
-                    "Exporter en STL…",
-                    Some(&EXPORT),
-                    self.exporting.is_none(),
-                ) {
-                    self.start_export();
+                let free = self.export.progress.is_none();
+                if item(ui, "Exporter…", Some(&EXPORT), free) {
+                    self.start_export(None);
                 }
+                ui.add_enabled_ui(free, |ui| {
+                    ui.menu_button("Exporter en", |ui| {
+                        for (kind, name) in export::Kind::ALL {
+                            if item(ui, name, None, true) {
+                                self.start_export(Some(kind));
+                            }
+                        }
+                    });
+                });
                 ui.separator();
                 if item(ui, "Quitter", None, true) {
                     self.request(&ctx, Pending::Quit);
@@ -709,12 +681,12 @@ impl EditorApp {
         ui.add_space(8.0);
         if ui
             .add_enabled(
-                self.exporting.is_none(),
-                egui::Button::new("Exporter en STL…"),
+                self.export.progress.is_none(),
+                egui::Button::new("Exporter…"),
             )
             .clicked()
         {
-            self.start_export();
+            self.start_export(None);
         }
     }
 
@@ -785,9 +757,9 @@ impl EditorApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(progress) = &self.exporting {
+            if let Some(progress) = &self.export.progress {
                 let value = progress.load(Ordering::Relaxed) as f32 / 1000.0;
-                ui.label("Export STL");
+                ui.label("Export");
                 ui.add(
                     egui::ProgressBar::new(value)
                         .desired_width(160.0)
@@ -1161,89 +1133,6 @@ impl EditorApp {
         }
         if close {
             self.new_dialog = None;
-        }
-    }
-
-    fn export_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut step) = self.export_step else {
-            return;
-        };
-        let mut choose = false;
-        let field = self.project.terrain.field();
-        let base_mm = &mut self.project.base_mm;
-        let mut base_changed = false;
-        let modal = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-            ui.heading("Exporter en STL");
-            ui.add_space(4.0);
-            egui::Grid::new("export").num_columns(2).show(ui, |ui| {
-                ui.label("Finesse du maillage");
-                let label = |s: usize| format!("{} mm", number(s as f32 * field.spacing(), 2));
-                egui::ComboBox::from_id_salt("maille")
-                    .selected_text(label(step))
-                    .show_ui(ui, |ui| {
-                        for s in 1..=10 {
-                            ui.selectable_value(&mut step, s, label(s));
-                        }
-                    });
-                ui.end_row();
-                ui.label("Épaisseur sous le point bas");
-                base_changed = ui
-                    .add(
-                        egui::DragValue::new(base_mm)
-                            .custom_parser(parse_number)
-                            .range(0.4..=50.0)
-                            .speed(0.1)
-                            .suffix(" mm"),
-                    )
-                    .changed();
-                ui.end_row();
-                let (lo, hi) = field.min_max();
-                ui.label("Pièce");
-                ui.label(format!(
-                    "{} × {} × {} mm",
-                    number(field.width_mm(), 1),
-                    number(field.depth_mm(), 1),
-                    number(hi - lo + *base_mm, 1)
-                ));
-                ui.end_row();
-                let triangles = stl::triangle_count(field, step);
-                ui.label("Fichier");
-                ui.label(format!(
-                    "{} millions de triangles, {} Mo",
-                    number(triangles as f32 / 1e6, 1),
-                    number(stl::file_size(triangles) as f32 / 1e6, 0)
-                ));
-                ui.end_row();
-            });
-            if stl::triangle_count(field, step) > 10_000_000 {
-                ui.colored_label(
-                    WARNING,
-                    "Ce fichier risque d'être trop lourd pour votre logiciel d'impression.",
-                );
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Exporter…").clicked() {
-                    choose = true;
-                }
-                if ui.button("Annuler").clicked() {
-                    ui.close();
-                }
-            });
-        });
-        self.export_step = (!modal.should_close()).then_some(step);
-        self.modified |= base_changed;
-        if choose {
-            let dialog = rfd::AsyncFileDialog::new()
-                .set_title("Exporter en STL")
-                .add_filter("Fichier STL", &["stl"])
-                .set_file_name(format!("{}.stl", self.file_stem()));
-            self.ask(ctx, dialog.save_file(), |mut path| {
-                if path.extension().is_none() {
-                    path.set_extension("stl");
-                }
-                Message::ExportTo(path)
-            });
         }
     }
 }
