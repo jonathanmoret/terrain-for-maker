@@ -5,6 +5,7 @@
 
 use eframe::wgpu;
 use glam::{Vec2, Vec3};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use terrain_for_maker::camera::Camera;
 use terrain_for_maker::heightfield::Heightfield;
 use terrain_for_maker::render::{Cursor, DEPTH_FORMAT, Scene, TerrainRenderer};
@@ -17,7 +18,17 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-fn gpu() -> Option<Gpu> {
+/// Une seule carte pour tous les tests, l'un après l'autre, comme dans
+/// l'application. Le pilote logiciel de Windows s'arrête parfois brutalement
+/// quand plusieurs s'ouvrent à la fois.
+fn gpu() -> Option<MutexGuard<'static, Gpu>> {
+    static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
+    let gpu = GPU.get_or_init(|| open_gpu().map(Mutex::new)).as_ref()?;
+    // Un test qui échoue n'empêche pas les suivants.
+    Some(gpu.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn open_gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         flags: Default::default(),
