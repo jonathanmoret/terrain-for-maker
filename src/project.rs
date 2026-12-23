@@ -358,6 +358,16 @@ mod tests {
     }
 
     #[test]
+    fn a_project_from_version_1_0_still_opens() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exemple.terrain");
+        let field = Project::load(Path::new(path)).unwrap().terrain;
+        let field = field.field();
+        assert_eq!((field.cols(), field.rows()), (201, 201));
+        let (low, high) = field.min_max();
+        assert!(high - low > 10.0);
+    }
+
+    #[test]
     fn a_project_from_before_the_limits_still_opens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.terrain");

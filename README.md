@@ -2,9 +2,15 @@
 
 Éditeur de terrain multiplateforme pour l'impression 3D, le tracé, la découpe laser et l'export de heightmap.
 
-## État
+## Installer
 
-Étapes 1 à 3 sur 4 : modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter pour l'impression 3D, la découpe laser et le tracé.
+Les versions publiées se trouvent dans la page [Releases](https://github.com/jonathanmoret/terrain-for-maker/releases) : un installateur et un programme portable pour Windows, un paquet `.deb` et une archive pour Linux, une image disque pour chaque type de Mac. [`paquets/notes.md`](paquets/notes.md) indique quel fichier choisir et comment confirmer la première ouverture.
+
+Sous Windows et Linux, un double clic sur un projet `.terrain` l'ouvre. Sur Mac, il faut passer par le menu Fichier.
+
+## Fonctions
+
+Modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter pour l'impression 3D, la découpe laser et le tracé.
 
 - Pinceaux : élever, abaisser, lisser, aplanir, bruit, terrasses et pente
 - Points et droites posés sur un plan, avec hauteur, rayon et courbe de diffusion
@@ -59,6 +65,14 @@ cargo test
 
 Le test d'affichage dessine une image sans fenêtre. Il s'arrête sans échouer si aucune carte graphique n'est disponible ; `EXIGER_GPU=1` le rend obligatoire. `cargo run --release --example mesure` mesure les performances sur le plus grand terrain.
 
+## Publier une version
+
+1. Changer `version` dans `Cargo.toml`.
+2. Si les dépendances ont changé, refaire `paquets/LICENCES.txt` avec la commande écrite en tête de ce fichier.
+3. Pousser une étiquette du même numéro, par exemple `v1.0.0`.
+
+GitHub Actions compile les paquets, les installe et les ouvre sur chaque système, puis crée un brouillon de version à relire et à publier. La variable `TERRAIN_CAPTURE` sert à ces essais : l'application enregistre une image de sa fenêtre à ce chemin, puis se ferme.
+
 ## Organisation du code
 
 | Fichier | Rôle |
@@ -77,5 +91,6 @@ Le test d'affichage dessine une image sans fenêtre. Il s'arrête sans échouer 
 | `src/hatch.rs` | Les lignes parallèles |
 | `src/heightmap.rs` | L'export PNG |
 | `src/drawing.rs`, `src/surface.rs` | Les tracés, le SVG et la surface à dessiner |
+| `paquets/` | Les installateurs, leurs essais, l'icône et les licences |
 | `src/render.rs`, `src/shader.wgsl` | L'affichage 3D |
 | `src/app/` | La fenêtre |

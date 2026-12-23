@@ -151,11 +151,7 @@ impl Stroke {
                     });
                 }
                 Tool::Noise => {
-                    let noise = Noise::new(NOISE_SEED);
-                    let amount = brush.speed * dt;
-                    edit_at(field, brush, center, rect, |h, w, p| {
-                        h + w * amount * noise.fractal(p / brush.grain_mm, 3, 0.5)
-                    });
+                    roughen(field, brush, center, rect, brush.speed * dt);
                 }
                 Tool::Terrace => {
                     let rate = blend_rate(brush.force, dt);
@@ -222,23 +218,13 @@ fn blend_rate(force: f32, dt: f32) -> f32 {
     1.0 - (-force * 12.0 * dt).exp()
 }
 
+/// Applique `f` à chaque hauteur, avec son poids.
 fn edit(
     field: &mut Heightfield,
     brush: &Brush,
     center: Vec2,
     rect: Rect,
     f: impl Fn(f32, f32) -> f32 + Sync,
-) {
-    edit_at(field, brush, center, rect, |h, w, _| f(h, w));
-}
-
-/// Applique `f` à chaque hauteur, avec son poids et sa position en mm.
-fn edit_at(
-    field: &mut Heightfield,
-    brush: &Brush,
-    center: Vec2,
-    rect: Rect,
-    f: impl Fn(f32, f32, Vec2) -> f32 + Sync,
 ) {
     let (cols, s) = (field.cols(), field.spacing());
     field.data_mut()[rect.y0 * cols..rect.y1 * cols]
@@ -251,7 +237,7 @@ fn edit_at(
                 let p = Vec2::new(x as f32 * s, y);
                 let w = brush.weight(p - center);
                 if w > 0.0 {
-                    *h = brush.hold(*h, f(*h, w, p));
+                    *h = brush.hold(*h, f(*h, w));
                 }
             }
         });
@@ -259,6 +245,31 @@ fn edit_at(
 
 fn add(field: &mut Heightfield, brush: &Brush, center: Vec2, rect: Rect, amount: f32) {
     edit(field, brush, center, rect, |h, w| h + w * amount);
+}
+
+/// Ajoute des irrégularités, ligne par ligne.
+fn roughen(field: &mut Heightfield, brush: &Brush, center: Vec2, rect: Rect, amount: f32) {
+    let noise = Noise::new(NOISE_SEED);
+    let (cols, s) = (field.cols(), field.spacing());
+    let step = s / brush.grain_mm;
+    field.data_mut()[rect.y0 * cols..rect.y1 * cols]
+        .par_chunks_mut(cols)
+        .with_min_len(16)
+        .zip(rect.y0..rect.y1)
+        .for_each_init(
+            || vec![0.0; rect.x1 - rect.x0],
+            |row, (line, y)| {
+                let start = Vec2::new(rect.x0 as f32, y as f32) * step;
+                noise.fractal_row(start, step, 3, 0.5, row);
+                let dy = y as f32 * s - center.y;
+                for ((h, n), x) in line[rect.x0..rect.x1].iter_mut().zip(&*row).zip(rect.x0..) {
+                    let w = brush.weight(Vec2::new(x as f32 * s - center.x, dy));
+                    if w > 0.0 {
+                        *h = brush.hold(*h, *h + w * amount * n);
+                    }
+                }
+            },
+        );
 }
 
 /// Rapproche chaque point de la moyenne de ses voisins. Le voisinage grandit

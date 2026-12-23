@@ -1,5 +1,6 @@
 //! La fenêtre : menus, réglages, vue 3D et gestes de la souris.
 
+pub mod capture;
 mod elements;
 mod export;
 mod relief;
@@ -1050,6 +1051,7 @@ impl EditorApp {
                         }
                     });
                 ui.label("Sur Mac, la touche Commande remplace Ctrl.");
+                ui.weak(concat!("Terrain for Maker ", env!("CARGO_PKG_VERSION")));
                 ui.add_space(8.0);
                 if ui.button("Fermer").clicked() {
                     ui.close();

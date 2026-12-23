@@ -3,6 +3,8 @@ name: Compilation
 on:
   push:
     branches: [main]
+    # Une étiquette comme v1.0.0 prépare une version à publier.
+    tags: ["v*"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -19,6 +21,8 @@ env:
   CARGO_INCREMENTAL: 0
   # Le test d'affichage doit vraiment dessiner sur chaque système.
   EXIGER_GPU: 1
+  # Plus ancien macOS pris en charge, comme dans paquets/mac.sh.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   verifier:
@@ -29,8 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { nom: Windows, machine: windows-2025, fichier: target/release/terrain-for-maker.exe }
-          - { nom: Linux, machine: ubuntu-22.04, fichier: terrain-for-maker.tar.gz }
+          - { nom: Windows, machine: windows-2025 }
+          - { nom: Linux, machine: ubuntu-22.04 }
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -44,15 +48,34 @@ jobs:
           cargo clippy --release --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      # GitHub retire le droit d'exécution des fichiers seuls ; tar le garde.
-      - name: Archive
+      - name: Version
+        shell: bash
+        run: echo "VERSION=$(cargo pkgid | sed 's/.*[#@]//')" >> "$GITHUB_ENV"
+      - name: Paquets Windows
+        if: runner.os == 'Windows'
+        run: paquets/windows.ps1 $env:VERSION
+      - name: Paquets Linux
         if: runner.os == 'Linux'
-        run: tar -czf terrain-for-maker.tar.gz -C target/release terrain-for-maker
+        run: paquets/linux.sh "$VERSION"
+      # Chaque paquet est installé, ouvert sur un projet, puis désinstallé.
+      - name: Essai du paquet Windows
+        if: runner.os == 'Windows'
+        run: paquets/essai-windows.ps1 $env:VERSION
+        timeout-minutes: 5
+      - name: Essai du paquet Linux
+        if: runner.os == 'Linux'
+        run: paquets/essai-linux.sh "$VERSION"
+        timeout-minutes: 5
       - uses: actions/upload-artifact@v7
         with:
           name: terrain-for-maker-${{ matrix.nom }}
-          path: ${{ matrix.fichier }}
+          path: target/paquets/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: capture-${{ matrix.nom }}
+          path: target/capture.png
 
   verifier-mac:
     name: ${{ matrix.nom }}
@@ -65,18 +88,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { nom: Mac-ARM, machine: macos-15 }
-          - { nom: Mac-Intel, machine: macos-15-intel }
+          - { nom: Mac-ARM, puce: ARM, machine: macos-15 }
+          - { nom: Mac-Intel, puce: Intel, machine: macos-15-intel }
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      # GitHub retire le droit d'exécution des fichiers seuls ; tar le garde.
-      - name: Archive
-        run: tar -czf terrain-for-maker.tar.gz -C target/release terrain-for-maker
+      - name: Version
+        run: echo "VERSION=$(cargo pkgid | sed 's/.*[#@]//')" >> "$GITHUB_ENV"
+      - run: paquets/mac.sh "$VERSION" "${{ matrix.puce }}"
+      - name: Essai du paquet Mac
+        run: paquets/essai-mac.sh "$VERSION" "${{ matrix.puce }}"
+        timeout-minutes: 5
       - uses: actions/upload-artifact@v7
         with:
           name: terrain-for-maker-${{ matrix.nom }}
-          path: terrain-for-maker.tar.gz
+          path: target/paquets/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: capture-${{ matrix.nom }}
+          path: target/capture.png
+
+  publier:
+    name: Brouillon de version
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verifier, verifier-mac]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: terrain-for-maker-*
+          path: paquets-prets
+          merge-multiple: true
+      # La version reste un brouillon : une personne la relit et la publie.
+      - name: Brouillon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ETIQUETTE: ${{ github.ref_name }}
+        run: |
+          version=${ETIQUETTE#v}
+          if ! grep -qx "version = \"$version\"" Cargo.toml; then
+            echo "L'étiquette $ETIQUETTE ne correspond pas à la version de Cargo.toml."
+            exit 1
+          fi
+          gh release create "$ETIQUETTE" paquets-prets/* --draft --verify-tag \
+            --title "Terrain for Maker $version" --notes-file paquets/notes.md
