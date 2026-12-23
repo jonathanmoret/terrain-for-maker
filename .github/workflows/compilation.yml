@@ -1,0 +1,75 @@
+name: Compilation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: compilation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Le test d'affichage doit vraiment dessiner sur chaque système.
+  EXIGER_GPU: 1
+
+jobs:
+  verifier:
+    name: ${{ matrix.nom }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { nom: Windows, machine: windows-2025, programme: terrain-for-maker.exe }
+          - { nom: Linux, machine: ubuntu-22.04, programme: terrain-for-maker }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Pilote graphique logiciel
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Style et analyse
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: terrain-for-maker-${{ matrix.nom }}
+          path: target/release/${{ matrix.programme }}
+          if-no-files-found: error
+
+  verifier-mac:
+    name: ${{ matrix.nom }}
+    # Les machines Mac coûtent bien plus de minutes : elles attendent que la
+    # demande de fusion soit prête.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { nom: Mac-ARM, machine: macos-15 }
+          - { nom: Mac-Intel, machine: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: terrain-for-maker-${{ matrix.nom }}
+          path: target/release/terrain-for-maker
+          if-no-files-found: error
