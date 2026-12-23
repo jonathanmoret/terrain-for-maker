@@ -3,6 +3,7 @@
 //! s'ajouteront comme nouvelles entrées.
 
 use crate::heightfield::{Heightfield, MAX_SIDE_MM, MIN_SPACING_MM, samples_for};
+use crate::limits::Limits;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -42,12 +43,16 @@ struct Manifest {
     rows: usize,
     spacing_mm: f32,
     base_mm: f32,
+    #[serde(default)]
+    limits: Option<Limits>,
 }
 
 pub struct Project {
     pub field: Heightfield,
     /// Épaisseur de matière sous le point le plus bas.
     pub base_mm: f32,
+    /// Hauteurs à ne pas dépasser, si elles sont activées.
+    pub limits: Option<Limits>,
 }
 
 impl Project {
@@ -55,6 +60,7 @@ impl Project {
         Self {
             field: Heightfield::flat(width_mm, depth_mm, spacing),
             base_mm: 3.0,
+            limits: None,
         }
     }
 
@@ -69,6 +75,7 @@ impl Project {
                 rows: self.field.rows(),
                 spacing_mm: self.field.spacing(),
                 base_mm: self.base_mm,
+                limits: self.limits,
             };
             zip.start_file(MANIFEST, options)?;
             zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::from)?)?;
@@ -103,6 +110,7 @@ impl Project {
             || !(2..=limit).contains(&m.rows)
             || !(m.spacing_mm.is_finite() && m.spacing_mm > 0.0)
             || !(m.base_mm.is_finite() && m.base_mm > 0.0)
+            || m.limits.is_some_and(|l| !l.is_valid())
         {
             return Err(invalid("dimensions hors limites"));
         }
@@ -126,6 +134,7 @@ impl Project {
         Ok(Self {
             field: Heightfield::from_data(m.cols, m.rows, m.spacing_mm, data),
             base_mm: m.base_mm,
+            limits: m.limits,
         })
     }
 }
@@ -164,6 +173,10 @@ mod tests {
         Project {
             field: Heightfield::from_data(cols, rows, 0.7, data),
             base_mm: 4.5,
+            limits: Some(Limits {
+                min_mm: -8.5,
+                max_mm: 9.0,
+            }),
         }
     }
 
@@ -178,6 +191,7 @@ mod tests {
         assert_eq!(p.field.data(), q.field.data());
         assert_eq!((q.field.cols(), q.field.rows()), (151, 101));
         assert_eq!((q.field.spacing(), q.base_mm), (0.7, 4.5));
+        assert_eq!(p.limits, q.limits);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -224,6 +238,23 @@ mod tests {
         zip.write_all(json.as_bytes()).unwrap();
         zip.finish().unwrap();
         Project::load(&path)
+    }
+
+    #[test]
+    fn a_project_from_before_the_limits_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.terrain");
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(
+            br#"{"format":"terrain-for-maker","version":1,"cols":2,"rows":2,"spacing_mm":1.0,"base_mm":3.0}"#,
+        )
+        .unwrap();
+        zip.start_file(HEIGHTS, options).unwrap();
+        zip.write_all(&[0; 16]).unwrap();
+        zip.finish().unwrap();
+        assert_eq!(Project::load(&path).unwrap().limits, None);
     }
 
     #[test]

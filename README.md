@@ -7,6 +7,8 @@
 Étape 1 sur 4 : modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter en STL.
 
 - Pinceaux : élever, abaisser, lisser, aplanir, avec rayon, force, bord et forme réglables
+- Hauteurs minimum et maximum, mesurées depuis le sol de départ, que les pinceaux ne dépassent pas
+- Étirement du relief entre ces deux hauteurs
 - Annulation et rétablissement
 - Fichier projet `.terrain`
 - Export STL fermé, avec une épaisseur réglable sous le point le plus bas
@@ -42,6 +44,7 @@ Le test d'affichage dessine une image sans fenêtre. Il s'arrête sans échouer 
 | --- | --- |
 | `src/heightfield.rs` | La grille de hauteurs, en millimètres |
 | `src/brush.rs` | Les pinceaux |
+| `src/limits.rs` | Les hauteurs limites et l'étirement du relief |
 | `src/history.rs` | L'annulation |
 | `src/project.rs` | Le fichier projet |
 | `src/stl.rs` | L'export STL |

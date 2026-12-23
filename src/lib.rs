@@ -8,6 +8,7 @@ pub mod brush;
 pub mod camera;
 pub mod heightfield;
 pub mod history;
+pub mod limits;
 pub mod project;
 pub mod render;
 pub mod stl;

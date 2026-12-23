@@ -6,6 +6,7 @@ use crate::heightfield::{
     MAX_SIDE_MM, MAX_SPACING_MM, MIN_SIDE_MM, MIN_SPACING_MM, Rect, samples_for,
 };
 use crate::history::History;
+use crate::limits::{Limits, MIN_GAP_MM};
 use crate::project::{self, Project, ProjectError};
 use crate::render::{Cursor, Scene, TerrainRenderer};
 use crate::stl;
@@ -40,6 +41,10 @@ const TOOLS: [(Tool, &str, Key, &str); 4] = [
         "Ramène à la hauteur du premier clic",
     ),
 ];
+
+/// Hauteur extrême réglable, au-dessus comme au-dessous du sol de départ.
+const LIMIT_RANGE_MM: f32 = 300.0;
+const WARNING: Color32 = Color32::from_rgb(240, 180, 60);
 
 /// Action qui ferait perdre le travail non enregistré.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +89,8 @@ pub struct EditorApp {
     camera: Camera,
     tool: Tool,
     brush: Brush,
+    /// Dernières limites réglées, reprises si on les réactive.
+    last_limits: Limits,
     stroke: Option<Stroke>,
     /// Heure de la dernière avance du pinceau, en secondes.
     stroke_time: f64,
@@ -130,6 +137,7 @@ impl EditorApp {
             camera: Camera::framing(size.width_mm, size.depth_mm),
             tool: Tool::Raise,
             brush: Brush::default(),
+            last_limits: Limits::default(),
             stroke: None,
             stroke_time: 0.0,
             hover: None,
@@ -158,6 +166,7 @@ impl EditorApp {
         self.camera = Camera::framing(project.field.width_mm(), project.field.depth_mm());
         self.project = project;
         self.path = path;
+        self.last_limits = self.project.limits.unwrap_or_default();
         self.history = History::default();
         self.stroke = None;
         self.hover = None;
@@ -524,6 +533,8 @@ impl EditorApp {
             row("Dénivelé", format!("{} mm", number(hi - lo, 1)));
         });
         ui.add_space(4.0);
+        self.limits_panel(ui);
+        ui.add_space(4.0);
         ui.label("Épaisseur sous le point bas");
         let base = egui::Slider::new(&mut self.project.base_mm, 0.4..=50.0)
             .custom_parser(parse_number)
@@ -542,6 +553,65 @@ impl EditorApp {
             .clicked()
         {
             self.start_export();
+        }
+    }
+
+    fn limits_panel(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.project.limits.is_some();
+        if ui
+            .checkbox(&mut on, "Limiter la hauteur")
+            .on_hover_text("Les pinceaux ne dépassent pas ces hauteurs")
+            .changed()
+        {
+            self.project.limits = on.then_some(self.last_limits);
+            self.modified = true;
+        }
+        let Some(limits) = &mut self.project.limits else {
+            return;
+        };
+        let before = *limits;
+        egui::Grid::new("limites").num_columns(2).show(ui, |ui| {
+            let height = |ui: &mut egui::Ui, value: &mut f32, range| {
+                ui.add(
+                    egui::DragValue::new(value)
+                        .custom_parser(parse_number)
+                        .range(range)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" mm"),
+                );
+                ui.end_row();
+            };
+            ui.label("Maximum");
+            let floor = limits.min_mm + MIN_GAP_MM;
+            height(ui, &mut limits.max_mm, floor..=LIMIT_RANGE_MM);
+            ui.label("Minimum");
+            let ceiling = limits.max_mm - MIN_GAP_MM;
+            height(ui, &mut limits.min_mm, -LIMIT_RANGE_MM..=ceiling);
+        });
+        let limits = *limits;
+        self.last_limits = limits;
+        self.modified |= limits != before;
+        ui.label(RichText::new("0 mm = sol de départ").weak());
+        let (lo, hi) = self.project.field.min_max();
+        if !limits.contains((lo, hi)) {
+            ui.colored_label(WARNING, "Le relief actuel dépasse ces limites.");
+        }
+        let stretch = ui
+            .add_enabled(
+                hi - lo >= 1e-4,
+                egui::Button::new("Étirer le relief entre les deux"),
+            )
+            .on_hover_text(
+                "Le point bas arrive au minimum, le point haut au maximum. S'annule avec Ctrl+Z.",
+            )
+            .on_disabled_hover_text("Le terrain est plat : il n'y a rien à étirer.");
+        if stretch.clicked() {
+            self.end_stroke();
+            if let Some(rect) = limits.stretch(&mut self.project.field, &mut self.history) {
+                self.upload(rect);
+                self.modified = true;
+            }
         }
     }
 
@@ -633,7 +703,11 @@ impl EditorApp {
                 let stroke = self
                     .stroke
                     .get_or_insert_with(|| Stroke::begin(field, &mut self.history, at));
-                let dirty = stroke.advance(field, &mut self.history, &self.brush, tool, at, dt);
+                let brush = Brush {
+                    limits: self.project.limits,
+                    ..self.brush
+                };
+                let dirty = stroke.advance(field, &mut self.history, &brush, tool, at, dt);
                 if let Some(rect) = dirty {
                     self.upload(rect);
                 }
@@ -875,7 +949,7 @@ impl EditorApp {
             });
             if stl::triangle_count(field, step) > 10_000_000 {
                 ui.colored_label(
-                    Color32::from_rgb(240, 180, 60),
+                    WARNING,
                     "Ce fichier risque d'être trop lourd pour votre logiciel d'impression.",
                 );
             }

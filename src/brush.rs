@@ -3,6 +3,7 @@
 
 use crate::heightfield::{Heightfield, Rect, accumulate};
 use crate::history::History;
+use crate::limits::Limits;
 use glam::Vec2;
 use rayon::prelude::*;
 
@@ -38,6 +39,8 @@ pub struct Brush {
     pub force: f32,
     pub falloff: Falloff,
     pub tip: Tip,
+    /// Hauteurs que le pinceau ne dépasse pas.
+    pub limits: Option<Limits>,
 }
 
 impl Default for Brush {
@@ -48,6 +51,7 @@ impl Default for Brush {
             force: 0.5,
             falloff: Falloff::Soft,
             tip: Tip::Round,
+            limits: None,
         }
     }
 }
@@ -72,6 +76,10 @@ impl Brush {
             // Une fine transition évite un bord en escalier.
             Falloff::Hard => ((1.0 - d) / 0.08).min(1.0),
         }
+    }
+
+    fn hold(&self, before: f32, after: f32) -> f32 {
+        self.limits.map_or(after, |l| l.hold(before, after))
     }
 
     fn rect(&self, field: &Heightfield, center: Vec2) -> Option<Rect> {
@@ -170,7 +178,7 @@ fn edit(
             for (h, x) in line[rect.x0..rect.x1].iter_mut().zip(rect.x0..) {
                 let w = brush.weight(Vec2::new(x as f32 * s - center.x, dy));
                 if w > 0.0 {
-                    *h = f(*h, w);
+                    *h = brush.hold(*h, f(*h, w));
                 }
             }
         });
@@ -206,7 +214,7 @@ fn smooth(field: &mut Heightfield, brush: &Brush, center: Vec2, rect: Rect, dt: 
             {
                 let w = brush.weight(Vec2::new(x as f32 * s - center.x, dy));
                 let b = row[k] + (row[k + 1] - row[k]) * t;
-                *h += (b - *h) * (w * rate);
+                *h = brush.hold(*h, *h + (b - *h) * (w * rate));
             }
         });
 }
@@ -372,6 +380,22 @@ mod tests {
         run(&mut f, &brush, Tool::Lower, &[Vec2::splat(40.0)], 10);
         let (lo, hi) = f.min_max();
         assert!(lo.abs() < 1e-3 && hi.abs() < 1e-3);
+    }
+
+    #[test]
+    fn brushes_stop_at_the_limits() {
+        let brush = Brush {
+            speed: 50.0,
+            limits: Some(Limits {
+                min_mm: -4.0,
+                max_mm: 6.0,
+            }),
+            ..Default::default()
+        };
+        let mut f = Heightfield::flat(100.0, 100.0, 1.0);
+        run(&mut f, &brush, Tool::Raise, &[Vec2::splat(30.0)], 20);
+        run(&mut f, &brush, Tool::Lower, &[Vec2::splat(70.0)], 20);
+        assert_eq!(f.min_max(), (-4.0, 6.0));
     }
 
     #[test]
