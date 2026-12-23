@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { nom: Windows, machine: windows-2025, programme: terrain-for-maker.exe }
-          - { nom: Linux, machine: ubuntu-22.04, programme: terrain-for-maker }
+          - { nom: Windows, machine: windows-2025, fichier: target/release/terrain-for-maker.exe }
+          - { nom: Linux, machine: ubuntu-22.04, fichier: terrain-for-maker.tar.gz }
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -44,10 +44,14 @@ jobs:
           cargo clippy --release --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      # GitHub retire le droit d'exécution des fichiers seuls ; tar le garde.
+      - name: Archive
+        if: runner.os == 'Linux'
+        run: tar -czf terrain-for-maker.tar.gz -C target/release terrain-for-maker
       - uses: actions/upload-artifact@v7
         with:
           name: terrain-for-maker-${{ matrix.nom }}
-          path: target/release/${{ matrix.programme }}
+          path: ${{ matrix.fichier }}
           if-no-files-found: error
 
   verifier-mac:
@@ -68,8 +72,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      # GitHub retire le droit d'exécution des fichiers seuls ; tar le garde.
+      - name: Archive
+        run: tar -czf terrain-for-maker.tar.gz -C target/release terrain-for-maker
       - uses: actions/upload-artifact@v7
         with:
           name: terrain-for-maker-${{ matrix.nom }}
-          path: target/release/terrain-for-maker
+          path: terrain-for-maker.tar.gz
           if-no-files-found: error
