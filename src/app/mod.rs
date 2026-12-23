@@ -11,7 +11,7 @@ use crate::heightfield::{
 };
 use crate::limits::{Limits, MIN_GAP_MM};
 use crate::project::{self, Project, ProjectError};
-use crate::render::{Cursor, Scene, TerrainRenderer};
+use crate::render::{Cursor, Palette, Scene, TerrainRenderer};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use eframe::{egui_wgpu, wgpu};
 use glam::{Vec2, Vec3};
@@ -136,7 +136,7 @@ pub struct EditorApp {
     /// Départ de la pente en cours de tracé.
     ramp_from: Option<Vec2>,
     hover: Option<Vec3>,
-    height_colors: bool,
+    palette: Palette,
     show_grid: bool,
 
     new_dialog: Option<NewTerrain>,
@@ -188,7 +188,7 @@ impl EditorApp {
             stroke_time: 0.0,
             ramp_from: None,
             hover: None,
-            height_colors: true,
+            palette: Palette::Heights,
             show_grid: true,
             new_dialog: None,
             export: Default::default(),
@@ -529,8 +529,15 @@ impl EditorApp {
                 {
                     self.set_flat_view(flat);
                 }
-                ui.checkbox(&mut self.height_colors, "Couleurs selon la hauteur");
                 ui.checkbox(&mut self.show_grid, "Grille de 1 cm");
+                ui.separator();
+                for (palette, name) in [
+                    (Palette::Heights, "Couleurs selon la hauteur"),
+                    (Palette::Gray, "Niveaux de gris"),
+                    (Palette::Plain, "Couleur unie"),
+                ] {
+                    ui.radio_value(&mut self.palette, palette, name);
+                }
             });
             ui.menu_button("Aide", |ui| {
                 if item(ui, "Souris et raccourcis…", None, true) {
@@ -840,7 +847,7 @@ impl EditorApp {
             base_mm: self.project.base_mm,
             min_max: self.project.terrain.field().min_max(),
             cursor,
-            height_colors: self.height_colors,
+            palette: self.palette,
             grid_mm: self.show_grid.then_some(10.0),
         };
         ui.painter()

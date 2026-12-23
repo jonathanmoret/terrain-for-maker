@@ -8,7 +8,7 @@ use glam::{Vec2, Vec3};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use terrain_for_maker::camera::Camera;
 use terrain_for_maker::heightfield::Heightfield;
-use terrain_for_maker::render::{Cursor, DEPTH_FORMAT, Scene, TerrainRenderer};
+use terrain_for_maker::render::{Cursor, DEPTH_FORMAT, Palette, Scene, TerrainRenderer};
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -148,7 +148,7 @@ fn scene(field: &Heightfield) -> Scene {
         base_mm: 3.0,
         min_max: field.min_max(),
         cursor: None,
-        height_colors: false,
+        palette: Palette::Plain,
         grid_mm: None,
     }
 }
@@ -236,10 +236,33 @@ fn une_vue_rapprochee_du_plus_grand_terrain_reste_pleine() {
     let mut s = scene(&field);
     s.camera.distance = 20.0;
     s.camera.pitch = 1.2;
-    s.height_colors = true;
+    s.palette = Palette::Heights;
     s.grid_mm = Some(10.0);
     let pixels = image(&gpu, &field, &s);
     assert!(pixels.iter().all(|p| !is_background(p)));
+}
+
+#[test]
+fn les_niveaux_de_gris_vont_du_sombre_au_clair() {
+    let Some(gpu) = gpu() else { return };
+    // Deux plateaux : le gauche en bas, le droit en haut.
+    let data = (0..101 * 101)
+        .map(|i| if i % 101 < 50 { 0.0 } else { 20.0 })
+        .collect();
+    let field = Heightfield::from_data(101, 101, 1.0, data);
+    let mut s = scene(&field);
+    s.camera = Camera::plan(100.0, 100.0, WIDTH as f32 / HEIGHT as f32);
+    s.palette = Palette::Gray;
+    let pixels = image(&gpu, &field, &s);
+    let at = |x: u32| pixels[(HEIGHT / 2 * WIDTH + x) as usize];
+    let (low, high) = (at(WIDTH / 2 - 30), at(WIDTH / 2 + 30));
+    for p in [low, high] {
+        assert!(
+            p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1,
+            "{p:?}"
+        );
+    }
+    assert!(low[0] < 60 && high[0] > 200, "{low:?} {high:?}");
 }
 
 #[test]

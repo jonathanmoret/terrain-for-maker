@@ -2,7 +2,7 @@
 //! (dimensions, limites, points, droites et ondes) et les hauteurs brutes de la
 //! couche sculptée.
 
-use crate::elements::Layer;
+use crate::elements::{Effect, Element, Layer};
 use crate::heightfield::{Heightfield, MAX_SIDE_MM, MIN_SPACING_MM, samples_for};
 use crate::limits::Limits;
 use crate::terrain::Terrain;
@@ -15,8 +15,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 pub const EXTENSION: &str = "terrain";
 const FORMAT: &str = "terrain-for-maker";
 /// La version 2 ajoute la couche d'éléments. Un projet qui n'en contient pas
-/// reste lisible par la première version de l'application.
-const VERSION: u32 = 2;
+/// reste lisible par la première version de l'application. La version 3 compte
+/// l'atténuation des ondes par longueur d'onde, et non plus tous les 100 mm.
+const VERSION: u32 = 3;
 const MANIFEST: &str = "projet.json";
 const HEIGHTS: &str = "hauteurs.f32";
 
@@ -53,6 +54,16 @@ struct Manifest {
     layer: Option<Layer>,
 }
 
+/// La plus ancienne version qui lit ces éléments sans erreur.
+fn version_for(layer: Option<&Layer>) -> u32 {
+    let damped = |e: &Element| matches!(&e.effect, Effect::Wave(w) if w.damping != 0.0);
+    match layer {
+        None => 1,
+        Some(layer) if !layer.elements.iter().any(damped) => 2,
+        Some(_) => VERSION,
+    }
+}
+
 pub struct Project {
     pub terrain: Terrain,
     /// Épaisseur de matière sous le point le plus bas.
@@ -76,7 +87,7 @@ impl Project {
             let layer = (!layer.elements.is_empty()).then(|| layer.clone());
             let manifest = Manifest {
                 format: FORMAT.into(),
-                version: if layer.is_some() { VERSION } else { 1 },
+                version: version_for(layer.as_ref()),
                 cols: field.cols(),
                 rows: field.rows(),
                 spacing_mm: field.spacing(),
@@ -121,9 +132,16 @@ impl Project {
         {
             return Err(invalid("dimensions hors limites"));
         }
-        let layer = m.layer.unwrap_or_default();
+        let mut layer = m.layer.unwrap_or_default();
         if !layer.is_valid() {
             return Err(invalid("points illisibles"));
+        }
+        if m.version < 3 {
+            for element in &mut layer.elements {
+                if let Effect::Wave(wave) = &mut element.effect {
+                    *wave = wave.with_damping_per_100mm(wave.damping);
+                }
+            }
         }
         let expected = m.cols * m.rows * 4;
         let mut bytes = Vec::with_capacity(expected);
@@ -178,7 +196,7 @@ pub fn replace_file<E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elements::{Bump, Combine, Curve, Effect, Element, Origin, Wave};
+    use crate::elements::{Bump, Combine, Curve, Origin, Wave};
     use glam::Vec2;
 
     fn sample(elements: Vec<Element>) -> Project {
@@ -246,13 +264,52 @@ mod tests {
     fn only_projects_with_elements_need_the_new_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.terrain");
-        for (elements, version) in [(Vec::new(), 1), (elements(), 2)] {
+        for (elements, version) in [
+            (Vec::new(), 1),
+            (elements()[..1].to_vec(), 2),
+            (elements(), 3),
+        ] {
             sample(elements).save(&path).unwrap();
             let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
             let json: serde_json::Value =
                 serde_json::from_reader(zip.by_name(MANIFEST).unwrap()).unwrap();
             assert_eq!(json["version"], version);
         }
+    }
+
+    #[test]
+    fn an_old_wave_keeps_its_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.terrain");
+        let p = sample(elements());
+        p.save(&path).unwrap();
+        // Le même fichier, tel que l'ancienne version l'aurait écrit.
+        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut json = String::new();
+        let mut heights = Vec::new();
+        zip.by_name(MANIFEST)
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        zip.by_name(HEIGHTS)
+            .unwrap()
+            .read_to_end(&mut heights)
+            .unwrap();
+        let old = json.replace("\"version\": 3", "\"version\": 2");
+        assert_ne!(old, json);
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(old.as_bytes()).unwrap();
+        zip.start_file(HEIGHTS, options).unwrap();
+        zip.write_all(&heights).unwrap();
+        zip.finish().unwrap();
+        let q = Project::load(&path).unwrap();
+        let Effect::Wave(wave) = q.terrain.layer().elements[1].effect else {
+            panic!("onde perdue");
+        };
+        // 30 % de plus tous les 100 mm, soit moins à chaque onde de 20 mm.
+        assert!((wave.damping - (1.0 - 1.3f32.powf(0.2))).abs() < 1e-6);
     }
 
     #[test]
@@ -325,8 +382,8 @@ mod tests {
             )
         };
         assert!(matches!(
-            with_manifest(&json(3, 10)),
-            Err(ProjectError::TooRecent(3))
+            with_manifest(&json(VERSION + 1, 10)),
+            Err(ProjectError::TooRecent(_))
         ));
         assert!(matches!(
             with_manifest(&json(1, 9_000_000)),

@@ -126,8 +126,8 @@ pub struct Wave {
     pub shape: WaveShape,
     /// Décalage, en longueurs d'onde.
     pub phase: f32,
-    /// Part de l'amplitude perdue tous les 100 mm. Une valeur négative
-    /// amplifie l'onde.
+    /// Part de l'amplitude perdue à chaque longueur d'onde. Une valeur
+    /// négative amplifie l'onde.
     pub damping: f32,
     /// Distance où l'onde s'arrête, ou tout le terrain.
     pub reach_mm: Option<f32>,
@@ -157,9 +157,21 @@ impl Wave {
             }
             None => 1.0,
         };
-        let amplitude = self.amplitude_mm * (1.0 - self.damping).powf(d_mm / 100.0);
-        fade * amplitude.clamp(-CEILING_MM, CEILING_MM)
-            * self.shape.eval(d_mm / self.wavelength_mm - self.phase)
+        let waves = d_mm / self.wavelength_mm;
+        // Une amplification sur de nombreuses ondes reste un nombre fini.
+        let gain = (1.0 - self.damping).powf(waves).min(1e6);
+        let amplitude = self.amplitude_mm * gain;
+        fade * amplitude.clamp(-CEILING_MM, CEILING_MM) * self.shape.eval(waves - self.phase)
+    }
+
+    /// Convertit une atténuation donnée tous les 100 mm, comme dans les
+    /// premiers projets.
+    pub fn with_damping_per_100mm(self, damping: f32) -> Self {
+        let kept = (1.0 - damping).powf(self.wavelength_mm / 100.0);
+        Self {
+            damping: (1.0 - kept).clamp(-1.0, 0.99),
+            ..self
+        }
     }
 
     fn is_valid(&self) -> bool {
@@ -635,16 +647,48 @@ mod tests {
 
     #[test]
     fn damping_shrinks_or_grows_the_wave_with_distance() {
-        let at_100mm = |damping| {
-            Wave {
-                damping,
-                ..Default::default()
-            }
-            .eval(100.0)
+        // La part perdue se compte en longueurs d'onde, courtes ou longues.
+        for wavelength_mm in [5.0, 40.0] {
+            let crest = |damping, waves: f32| {
+                Wave {
+                    damping,
+                    wavelength_mm,
+                    ..Default::default()
+                }
+                .eval(waves * wavelength_mm)
+            };
+            assert!((crest(0.5, 1.0) - 1.5).abs() < 1e-3);
+            assert!((crest(0.5, 2.0) - 0.75).abs() < 1e-3);
+            assert!((crest(-0.5, 1.0) - 4.5).abs() < 1e-3);
+            assert!((crest(0.0, 3.0) - 3.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_strong_growth_stays_finite() {
+        let wave = Wave {
+            amplitude_mm: 0.0,
+            damping: -1.0,
+            wavelength_mm: MIN_WAVELENGTH_MM,
+            ..Default::default()
         };
-        assert!((at_100mm(0.5) - 1.5).abs() < 1e-3);
-        assert!((at_100mm(-0.5) - 4.5).abs() < 1e-3);
-        assert!((at_100mm(0.0) - 3.0).abs() < 1e-3);
+        assert_eq!(wave.eval(700.0), 0.0);
+        let wave = Wave {
+            amplitude_mm: 1.0,
+            ..wave
+        };
+        assert!(wave.eval(700.0).abs() <= CEILING_MM);
+    }
+
+    #[test]
+    fn an_old_damping_keeps_the_same_shape() {
+        let wave = Wave {
+            wavelength_mm: 25.0,
+            ..Default::default()
+        }
+        .with_damping_per_100mm(0.4);
+        assert!((wave.eval(100.0) - 1.8).abs() < 1e-3);
+        assert!((wave.eval(200.0) - 1.08).abs() < 1e-3);
     }
 
     #[test]

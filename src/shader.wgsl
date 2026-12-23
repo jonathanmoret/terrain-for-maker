@@ -8,7 +8,7 @@ struct Uniforms {
     heights: vec4<f32>,
     // Pas d'échantillonnage en mm, puis réserve.
     spacing: vec4<f32>,
-    // Colonnes, lignes, options (1 : couleurs, 2 : sortie sRGB), réserve.
+    // Colonnes, lignes, options (1 : couleurs, 2 : sortie sRGB, 4 : gris), réserve.
     size: vec4<u32>,
 };
 
@@ -149,9 +149,13 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
                - height_smooth(texel - vec2<f32>(0.0, footprint));
         normal = normalize(vec3<f32>(-dx, -dy, 2.0 * footprint * u.spacing.x));
         albedo = vec3<f32>(0.62, 0.59, 0.54);
+        let range = max(u.heights.y - u.heights.x, 1.0);
+        let t = clamp((in.world.z - u.heights.x) / range, 0.0, 1.0);
         if ((u.size.z & 1u) != 0u) {
-            let range = max(u.heights.y - u.heights.x, 1.0);
-            albedo = ramp(clamp((in.world.z - u.heights.x) / range, 0.0, 1.0));
+            albedo = ramp(t);
+        } else if ((u.size.z & 4u) != 0u) {
+            // Régulier pour l'œil. Le noir pur cacherait les formes.
+            albedo = vec3<f32>(pow(mix(0.10, 0.97, t), 2.2));
         }
     }
 

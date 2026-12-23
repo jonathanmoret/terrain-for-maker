@@ -38,6 +38,17 @@ pub struct Cursor {
     pub color: Vec3,
 }
 
+/// Couleurs de la surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Palette {
+    /// La même couleur partout.
+    Plain = 0,
+    /// Du vert en bas au blanc en haut.
+    Heights = 1,
+    /// Du noir en bas au blanc en haut, comme une heightmap.
+    Gray = 4,
+}
+
 /// Tout ce qui décrit une image, hors contenu du terrain.
 #[derive(Clone, Copy, Debug)]
 pub struct Scene {
@@ -46,7 +57,7 @@ pub struct Scene {
     pub base_mm: f32,
     pub min_max: (f32, f32),
     pub cursor: Option<Cursor>,
-    pub height_colors: bool,
+    pub palette: Palette,
     pub grid_mm: Option<f32>,
 }
 
@@ -261,7 +272,7 @@ impl TerrainRenderer {
         let (lo, hi) = scene.min_max;
         let floor = lo - scene.base_mm;
         let cursor = scene.cursor;
-        let options = scene.height_colors as u32 | (self.srgb_target as u32) << 1;
+        let options = scene.palette as u32 | (self.srgb_target as u32) << 1;
         let uniforms = Uniforms {
             view_proj,
             eye: scene.camera.eye().extend(1.0),
