@@ -4,11 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$1
-sudo apt-get install -y xvfb xdg-utils desktop-file-utils shared-mime-info
+sudo apt-get install -y xvfb libglib2.0-bin desktop-file-utils shared-mime-info
 desktop-file-validate paquets/terrain-for-maker.desktop
 sudo apt-get install -y "./target/paquets/TerrainForMaker-$version-Linux.deb"
 
-type=$(xdg-mime query filetype tests/exemple.terrain)
+# Comme le font les gestionnaires de fichiers. xdg-mime ne lit que le contenu
+# quand aucun bureau n'est lancé, et répond alors « zip ».
+type=$(gio info -a standard::content-type tests/exemple.terrain | sed -n 's/.*content-type: //p')
 [ "$type" = application/x-terrain-for-maker ] || { echo "Type de fichier inattendu : $type"; exit 1; }
 grep -q "application/x-terrain-for-maker=terrain-for-maker.desktop" /usr/share/applications/mimeinfo.cache
 
