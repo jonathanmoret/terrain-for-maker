@@ -4,6 +4,8 @@
 use crate::heightfield::{Heightfield, Rect, accumulate};
 use crate::history::History;
 use crate::limits::Limits;
+use crate::noise::Noise;
+use crate::relief::terrace;
 use glam::Vec2;
 use rayon::prelude::*;
 
@@ -13,6 +15,13 @@ pub enum Tool {
     Lower,
     Smooth,
     Flatten,
+    /// Ajoute des irrégularités.
+    Noise,
+    /// Taille des paliers réguliers.
+    Terrace,
+    /// Relie deux points par une pente droite. S'applique en une fois, avec
+    /// [`ramp`].
+    Ramp,
 }
 
 /// Façon dont l'effet diminue du centre vers le bord.
@@ -39,6 +48,10 @@ pub struct Brush {
     pub force: f32,
     pub falloff: Falloff,
     pub tip: Tip,
+    /// Largeur des irrégularités du bruit.
+    pub grain_mm: f32,
+    /// Écart entre deux terrasses.
+    pub terrace_mm: f32,
     /// Hauteurs que le pinceau ne dépasse pas.
     pub limits: Option<Limits>,
 }
@@ -51,6 +64,8 @@ impl Default for Brush {
             force: 0.5,
             falloff: Falloff::Soft,
             tip: Tip::Round,
+            grain_mm: 5.0,
+            terrace_mm: 3.0,
             limits: None,
         }
     }
@@ -83,16 +98,7 @@ impl Brush {
     }
 
     fn rect(&self, field: &Heightfield, center: Vec2) -> Option<Rect> {
-        let s = field.spacing();
-        let lo = ((center - self.radius_mm) / s).floor().max(Vec2::ZERO);
-        let hi = ((center + self.radius_mm) / s).ceil() + 1.0;
-        let rect = Rect {
-            x0: lo.x as usize,
-            y0: lo.y as usize,
-            x1: (hi.x.max(0.0) as usize).min(field.cols()),
-            y1: (hi.y.max(0.0) as usize).min(field.rows()),
-        };
-        (rect.x0 < rect.x1 && rect.y0 < rect.y1).then_some(rect)
+        field.rect_between(center - self.radius_mm, center + self.radius_mm)
     }
 }
 
@@ -103,8 +109,7 @@ pub struct Stroke {
 }
 
 impl Stroke {
-    pub fn begin(field: &Heightfield, history: &mut History, at: Vec2) -> Self {
-        history.begin();
+    pub fn new(field: &Heightfield, at: Vec2) -> Self {
         Self {
             last: at,
             flatten_height: field.sample(at.x, at.y),
@@ -145,6 +150,20 @@ impl Stroke {
                         h + (target - h) * (w * rate)
                     });
                 }
+                Tool::Noise => {
+                    let noise = Noise::new(NOISE_SEED);
+                    let amount = brush.speed * dt;
+                    edit_at(field, brush, center, rect, |h, w, p| {
+                        h + w * amount * noise.fractal(p / brush.grain_mm, 3, 0.5)
+                    });
+                }
+                Tool::Terrace => {
+                    let rate = blend_rate(brush.force, dt);
+                    edit(field, brush, center, rect, |h, w| {
+                        h + (terrace(h, 0.0, brush.terrace_mm, 0.85) - h) * (w * rate)
+                    });
+                }
+                Tool::Ramp => {}
             }
             accumulate(&mut dirty, Some(rect));
         }
@@ -154,6 +173,48 @@ impl Stroke {
         }
         dirty
     }
+}
+
+/// Les irrégularités restent à la même place d'un coup de pinceau à l'autre :
+/// repasser au même endroit les accentue.
+const NOISE_SEED: u32 = 20_231;
+
+/// Pente régulière entre deux points du relief. Le milieu du passage est droit
+/// et ses côtés rejoignent le terrain.
+pub fn ramp(
+    field: &mut Heightfield,
+    history: &mut History,
+    brush: &Brush,
+    a: Vec2,
+    b: Vec2,
+) -> Option<Rect> {
+    let ab = b - a;
+    let length2 = ab.length_squared();
+    if length2 < 1e-6 {
+        return None;
+    }
+    let rect = field.rect_between(a.min(b) - brush.radius_mm, a.max(b) + brush.radius_mm)?;
+    history.record(field, rect);
+    let (from, to) = (field.sample(a.x, a.y), field.sample(b.x, b.y));
+    let (cols, s) = (field.cols(), field.spacing());
+    field.data_mut()[rect.y0 * cols..rect.y1 * cols]
+        .par_chunks_mut(cols)
+        .with_min_len(16)
+        .zip(rect.y0..rect.y1)
+        .for_each(|(line, y)| {
+            for (h, x) in line[rect.x0..rect.x1].iter_mut().zip(rect.x0..) {
+                let p = Vec2::new(x as f32, y as f32) * s;
+                let t = ((p - a).dot(ab) / length2).clamp(0.0, 1.0);
+                let side = p.distance(a + ab * t);
+                let w = (2.0 * brush.weight(Vec2::new(side, 0.0))).min(1.0);
+                if w > 0.0 {
+                    let target = from + (to - from) * t;
+                    *h = brush.hold(*h, *h + (target - *h) * w);
+                }
+            }
+        });
+    field.refresh_bounds(rect);
+    Some(rect)
 }
 
 /// Part du chemin parcourue vers la cible pendant `dt`.
@@ -168,17 +229,29 @@ fn edit(
     rect: Rect,
     f: impl Fn(f32, f32) -> f32 + Sync,
 ) {
+    edit_at(field, brush, center, rect, |h, w, _| f(h, w));
+}
+
+/// Applique `f` à chaque hauteur, avec son poids et sa position en mm.
+fn edit_at(
+    field: &mut Heightfield,
+    brush: &Brush,
+    center: Vec2,
+    rect: Rect,
+    f: impl Fn(f32, f32, Vec2) -> f32 + Sync,
+) {
     let (cols, s) = (field.cols(), field.spacing());
     field.data_mut()[rect.y0 * cols..rect.y1 * cols]
         .par_chunks_mut(cols)
         .with_min_len(16)
         .enumerate()
         .for_each(|(i, line)| {
-            let dy = (rect.y0 + i) as f32 * s - center.y;
+            let y = (rect.y0 + i) as f32 * s;
             for (h, x) in line[rect.x0..rect.x1].iter_mut().zip(rect.x0..) {
-                let w = brush.weight(Vec2::new(x as f32 * s - center.x, dy));
+                let p = Vec2::new(x as f32 * s, y);
+                let w = brush.weight(p - center);
                 if w > 0.0 {
-                    *h = brush.hold(*h, f(*h, w));
+                    *h = brush.hold(*h, f(*h, w, p));
                 }
             }
         });
@@ -346,13 +419,12 @@ mod tests {
 
     fn run(field: &mut Heightfield, brush: &Brush, tool: Tool, path: &[Vec2], frames: usize) {
         let mut history = History::default();
-        let mut stroke = Stroke::begin(field, &mut history, path[0]);
+        let mut stroke = Stroke::new(field, path[0]);
         for &p in path {
             for _ in 0..frames {
                 stroke.advance(field, &mut history, brush, tool, p, 1.0 / frames as f32);
             }
         }
-        history.commit();
     }
 
     #[test]
@@ -406,7 +478,7 @@ mod tests {
         };
         let mut f = Heightfield::flat(200.0, 100.0, 1.0);
         let mut history = History::default();
-        let mut s = Stroke::begin(&f, &mut history, Vec2::new(20.0, 50.0));
+        let mut s = Stroke::new(&f, Vec2::new(20.0, 50.0));
         s.advance(
             &mut f,
             &mut history,
@@ -511,17 +583,54 @@ mod tests {
     }
 
     #[test]
-    fn a_stroke_is_undone_in_one_step() {
+    fn noise_roughens_without_moving_the_mean_much() {
+        let brush = Brush {
+            radius_mm: 40.0,
+            falloff: Falloff::Hard,
+            ..Default::default()
+        };
         let mut f = Heightfield::flat(100.0, 100.0, 0.5);
-        let mut h = History::default();
-        let mut s = Stroke::begin(&f, &mut h, Vec2::splat(20.0));
-        for i in 0..20 {
-            let to = Vec2::splat(20.0 + i as f32 * 3.0);
-            s.advance(&mut f, &mut h, &Brush::default(), Tool::Raise, to, 0.016);
+        run(&mut f, &brush, Tool::Noise, &[Vec2::splat(50.0)], 10);
+        let (lo, hi) = f.min_max();
+        assert!(lo < -2.0 && hi > 2.0, "{lo} {hi}");
+        let mean = f.data().iter().sum::<f32>() / f.data().len() as f32;
+        assert!(mean.abs() < 1.0, "{mean}");
+        assert_eq!(f.get(0, 0), 0.0);
+    }
+
+    #[test]
+    fn terraces_have_the_requested_spacing() {
+        let data = (0..101 * 101).map(|i| (i % 101) as f32 * 0.2).collect();
+        let mut f = Heightfield::from_data(101, 101, 1.0, data);
+        let brush = Brush {
+            radius_mm: 40.0,
+            force: 1.0,
+            falloff: Falloff::Hard,
+            terrace_mm: 5.0,
+            ..Default::default()
+        };
+        run(&mut f, &brush, Tool::Terrace, &[Vec2::splat(50.0)], 60);
+        for (x, h) in [(45, 10.0), (50, 10.0), (55, 10.0), (70, 15.0), (30, 5.0)] {
+            assert!((f.get(x, 50) - h).abs() < 0.05, "{x} {}", f.get(x, 50));
         }
-        h.commit();
-        h.undo(&mut f);
-        assert!(f.data().iter().all(|&v| v == 0.0));
-        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn a_ramp_joins_two_heights_in_a_straight_slope() {
+        let data = (0..101 * 101)
+            .map(|i| if i % 101 < 50 { 0.0 } else { 10.0 })
+            .collect();
+        let mut f = Heightfield::from_data(101, 101, 1.0, data);
+        let mut history = History::default();
+        let (a, b) = (Vec2::new(20.0, 50.0), Vec2::new(80.0, 50.0));
+        let brush = Brush::default();
+        assert!(ramp(&mut f, &mut history, &brush, a, b).is_some());
+        for x in 20..=80 {
+            let expected = (x - 20) as f32 / 6.0;
+            assert!((f.get(x, 50) - expected).abs() < 1e-3);
+            assert!((f.get(x, 54) - expected).abs() < 1e-3);
+        }
+        assert_eq!((f.get(45, 80), f.get(55, 80)), (0.0, 10.0));
+        assert!(ramp(&mut f, &mut history, &brush, a, a).is_none());
     }
 }

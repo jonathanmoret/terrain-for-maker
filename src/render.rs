@@ -284,9 +284,9 @@ impl TerrainRenderer {
             cells: [loaded.cols - 1, loaded.rows - 1],
             spacing: loaded.spacing,
             z: (floor, hi),
-            eye: scene.camera.eye(),
             view_proj,
-            pixels: scene.camera.pixels_per_mm_at_unit(scene.viewport_px.y),
+            camera: scene.camera,
+            viewport_height: scene.viewport_px.y,
         });
         let bytes: &[u8] = bytemuck::cast_slice(&chunks);
         if bytes.len() as u64 > self.instances.size() {
@@ -355,9 +355,9 @@ struct Selection {
     cells: [u32; 2],
     spacing: f32,
     z: (f32, f32),
-    eye: Vec3,
     view_proj: Mat4,
-    pixels: f32,
+    camera: Camera,
+    viewport_height: f32,
 }
 
 /// Morceaux visibles : origine, pas entre deux points, réserve.
@@ -385,8 +385,10 @@ fn visit(s: &Selection, origin: [u32; 2], step: u32, out: &mut Vec<[u32; 4]>) {
     if outside(&s.view_proj, min, max) {
         return;
     }
-    let distance = s.eye.distance(s.eye.clamp(min, max)).max(1e-3);
-    if step > 1 && s.spacing * step as f32 * s.pixels / distance > CELL_PIXELS {
+    let eye = s.camera.eye();
+    let distance = eye.distance(eye.clamp(min, max)).max(1e-3);
+    let scale = s.camera.pixels_per_mm(s.viewport_height, distance);
+    if step > 1 && s.spacing * step as f32 * scale > CELL_PIXELS {
         let half = CHUNK * step / 2;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             visit(s, [origin[0] + dx, origin[1] + dy], step / 2, out);
@@ -420,9 +422,9 @@ mod tests {
             cells,
             spacing,
             z: (-3.0, 30.0),
-            eye: camera.eye(),
             view_proj: camera.view_proj(1.5),
-            pixels: camera.pixels_per_mm_at_unit(1000.0),
+            camera: *camera,
+            viewport_height: 1000.0,
         }
     }
 

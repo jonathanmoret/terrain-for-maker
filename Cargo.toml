@@ -12,6 +12,7 @@ name = "terrain_for_maker"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 glam = { version = "0.34", features = ["bytemuck"] }
+png = "0.18"
 pollster = "0.4"
 rayon = "1.12"
 rfd = "0.18"

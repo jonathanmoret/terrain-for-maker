@@ -230,3 +230,32 @@ fn une_vue_rapprochee_du_plus_grand_terrain_reste_pleine() {
     let pixels = image(&gpu, &field, &s);
     assert!(pixels.iter().all(|p| !is_background(p)));
 }
+
+#[test]
+fn la_vue_de_dessus_montre_tout_le_terrain_a_l_echelle() {
+    let Some(gpu) = gpu() else { return };
+    let field = hills();
+    let aspect = WIDTH as f32 / HEIGHT as f32;
+    let mut s = scene(&field);
+    s.camera = Camera::plan(field.width_mm(), field.depth_mm(), aspect);
+    let pixels = image(&gpu, &field, &s);
+    // Le terrain forme un rectangle plein, sans perspective.
+    let corner = |x: f32, y: f32| {
+        let p = s
+            .camera
+            .view_proj(aspect)
+            .project_point3(Vec3::new(x, y, 0.0));
+        Vec2::new(
+            (p.x + 1.0) * 0.5 * WIDTH as f32,
+            (1.0 - p.y) * 0.5 * HEIGHT as f32,
+        )
+    };
+    let (a, b) = (corner(0.0, field.depth_mm()), corner(field.width_mm(), 0.0));
+    for (i, p) in pixels.iter().enumerate() {
+        let at = Vec2::new((i as u32 % WIDTH) as f32, (i as u32 / WIDTH) as f32) + 0.5;
+        let inside = (at - a).min(b - at).min_element();
+        if inside.abs() > 1.5 {
+            assert_eq!(!is_background(p), inside > 0.0, "{at}");
+        }
+    }
+}

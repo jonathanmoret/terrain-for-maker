@@ -1,11 +1,13 @@
 //! La fenêtre : menus, réglages, vue 3D et gestes de la souris.
 
+mod elements;
+mod relief;
+
 use crate::brush::{Brush, Falloff, Stroke, Tip, Tool};
 use crate::camera::Camera;
 use crate::heightfield::{
     MAX_SIDE_MM, MAX_SPACING_MM, MIN_SIDE_MM, MIN_SPACING_MM, Rect, samples_for,
 };
-use crate::history::History;
 use crate::limits::{Limits, MIN_GAP_MM};
 use crate::project::{self, Project, ProjectError};
 use crate::render::{Cursor, Scene, TerrainRenderer};
@@ -30,7 +32,7 @@ const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)
 const REDO_ALT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 
-const TOOLS: [(Tool, &str, Key, &str); 4] = [
+const TOOLS: [(Tool, &str, Key, &str); 7] = [
     (Tool::Raise, "Élever", Key::E, "Ajoute de la matière"),
     (Tool::Lower, "Abaisser", Key::B, "Retire de la matière"),
     (Tool::Smooth, "Lisser", Key::L, "Adoucit le relief"),
@@ -40,11 +42,41 @@ const TOOLS: [(Tool, &str, Key, &str); 4] = [
         Key::A,
         "Ramène à la hauteur du premier clic",
     ),
+    (
+        Tool::Noise,
+        "Bruit",
+        Key::N,
+        "Ajoute des irrégularités, comme de la roche",
+    ),
+    (
+        Tool::Terrace,
+        "Terrasses",
+        Key::T,
+        "Taille des paliers réguliers",
+    ),
+    (
+        Tool::Ramp,
+        "Pente",
+        Key::P,
+        "Glissez d'un point à un autre pour les relier par une pente droite",
+    ),
 ];
 
 /// Hauteur extrême réglable, au-dessus comme au-dessous du sol de départ.
 const LIMIT_RANGE_MM: f32 = 300.0;
+const RAMP_STROKE: egui::Stroke = egui::Stroke {
+    width: 2.0,
+    color: Color32::WHITE,
+};
 const WARNING: Color32 = Color32::from_rgb(240, 180, 60);
+
+/// Façon de modeler le terrain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Brushes,
+    Elements,
+    Relief,
+}
 
 /// Action qui ferait perdre le travail non enregistré.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +91,8 @@ enum Message {
     SaveTo(PathBuf, Option<Pending>),
     ExportTo(PathBuf),
     Exported(Result<PathBuf, String>),
+    OpenImage(PathBuf),
+    Job(relief::Outcome),
 }
 
 struct NewTerrain {
@@ -80,13 +114,19 @@ impl Default for NewTerrain {
 pub struct EditorApp {
     render: egui_wgpu::RenderState,
     project: Project,
-    history: History,
     path: Option<PathBuf>,
     modified: bool,
     /// Le nouveau terrain doit être envoyé en entier à la carte graphique.
     reload: bool,
 
     camera: Camera,
+    /// L'autre vue, reprise quand on passe du dessus à la 3D.
+    other_camera: Option<Camera>,
+    /// Proportions de la vue, largeur sur hauteur.
+    aspect: f32,
+    mode: Mode,
+    elements: elements::Editor,
+    relief: relief::Settings,
     tool: Tool,
     brush: Brush,
     /// Dernières limites réglées, reprises si on les réactive.
@@ -94,6 +134,8 @@ pub struct EditorApp {
     stroke: Option<Stroke>,
     /// Heure de la dernière avance du pinceau, en secondes.
     stroke_time: f64,
+    /// Départ de la pente en cours de tracé.
+    ramp_from: Option<Vec2>,
     hover: Option<Vec3>,
     height_colors: bool,
     show_grid: bool,
@@ -104,6 +146,8 @@ pub struct EditorApp {
     show_help: bool,
     error: Option<String>,
     status: String,
+    /// Titre actuel de la fenêtre.
+    title: String,
     quitting: bool,
     exporting: Option<Arc<AtomicU32>>,
     tx: Sender<Message>,
@@ -130,16 +174,21 @@ impl EditorApp {
         let mut app = Self {
             render,
             project: Project::new(size.width_mm, size.depth_mm, size.spacing),
-            history: History::default(),
             path: None,
             modified: false,
             reload: true,
             camera: Camera::framing(size.width_mm, size.depth_mm),
+            other_camera: None,
+            aspect: 1.5,
+            mode: Mode::Brushes,
+            elements: Default::default(),
+            relief: Default::default(),
             tool: Tool::Raise,
             brush: Brush::default(),
             last_limits: Limits::default(),
             stroke: None,
             stroke_time: 0.0,
+            ramp_from: None,
             hover: None,
             height_colors: true,
             show_grid: true,
@@ -149,6 +198,7 @@ impl EditorApp {
             show_help: false,
             error: None,
             status: "Cliquez sur le terrain pour l'élever.".into(),
+            title: String::new(),
             quitting: false,
             exporting: None,
             tx,
@@ -163,12 +213,15 @@ impl EditorApp {
     // --- Projet ---------------------------------------------------------
 
     fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
-        self.camera = Camera::framing(project.field.width_mm(), project.field.depth_mm());
         self.project = project;
+        self.frame_view();
+        self.other_camera = None;
         self.path = path;
-        self.last_limits = self.project.limits.unwrap_or_default();
-        self.history = History::default();
+        self.last_limits = self.project.terrain.limits().unwrap_or_default();
+        self.elements.selected = None;
+        self.elements.drag = None;
         self.stroke = None;
+        self.ramp_from = None;
         self.hover = None;
         self.modified = false;
         self.reload = true;
@@ -264,7 +317,7 @@ impl EditorApp {
         self.end_stroke();
         let progress = Arc::new(AtomicU32::new(0));
         self.exporting = Some(progress.clone());
-        let field = self.project.field.clone();
+        let field = self.project.terrain.field().clone();
         let base = self.project.base_mm;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -292,6 +345,8 @@ impl EditorApp {
                         Err(e) => self.error = Some(format!("Export impossible : {e}.")),
                     }
                 }
+                Message::OpenImage(path) => self.read_image(ctx, path),
+                Message::Job(outcome) => self.finish_job(outcome),
             }
         }
     }
@@ -303,35 +358,77 @@ impl EditorApp {
             .map_or("Mon terrain".into(), |s| s.to_string_lossy().into_owned())
     }
 
+    // --- Vue ------------------------------------------------------------
+
+    /// Montre tout le terrain, sans changer de type de vue.
+    fn frame_view(&mut self) {
+        let field = self.project.terrain.field();
+        let (width, depth) = (field.width_mm(), field.depth_mm());
+        self.camera = if self.camera.flat {
+            Camera::plan(width, depth, self.aspect)
+        } else {
+            Camera::framing(width, depth)
+        };
+    }
+
+    /// Passe de la 3D à la vue de dessus, et inversement.
+    fn set_flat_view(&mut self, flat: bool) {
+        if self.camera.flat == flat {
+            return;
+        }
+        let field = self.project.terrain.field();
+        let (width, depth) = (field.width_mm(), field.depth_mm());
+        let next = self.other_camera.take().unwrap_or(if flat {
+            Camera::plan(width, depth, self.aspect)
+        } else {
+            Camera::framing(width, depth)
+        });
+        self.other_camera = Some(std::mem::replace(&mut self.camera, next));
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.end_stroke();
+        self.elements.drag = None;
+        // Les points se posent sur un plan, le reste se modèle en volume.
+        self.set_flat_view(mode == Mode::Elements);
+        self.mode = mode;
+        self.status.clear();
+    }
+
     // --- Édition --------------------------------------------------------
 
-    fn upload(&self, rect: Rect) {
+    /// Montre une zone modifiée et retient que le projet a changé.
+    fn changed(&mut self, dirty: Option<Rect>) {
+        let Some(rect) = dirty else { return };
+        self.modified = true;
         let guard = self.render.renderer.read();
         if let Some(r) = guard.callback_resources.get::<TerrainRenderer>() {
-            r.update(&self.render.queue, &self.project.field, rect);
+            r.update(&self.render.queue, self.project.terrain.field(), rect);
         }
     }
 
+    /// Termine le geste en cours : il devient une étape annulable.
     fn end_stroke(&mut self) {
-        if self.stroke.take().is_some() && self.history.commit() {
-            self.modified = true;
-        }
+        self.stroke = None;
+        self.ramp_from = None;
+        self.modified |= self.project.terrain.commit();
     }
 
     fn undo(&mut self) {
         self.end_stroke();
-        if let Some(rect) = self.history.undo(&mut self.project.field) {
-            self.upload(rect);
-            self.modified = true;
-        }
+        let dirty = self.project.terrain.undo();
+        self.changed(dirty);
+        self.elements.after_undo(self.project.terrain.layer());
     }
 
     fn redo(&mut self) {
         self.end_stroke();
-        if let Some(rect) = self.history.redo(&mut self.project.field) {
-            self.upload(rect);
-            self.modified = true;
-        }
+        let dirty = self.project.terrain.redo();
+        self.changed(dirty);
+        self.elements.after_undo(self.project.terrain.layer());
     }
 
     fn modal_open(&self) -> bool {
@@ -340,6 +437,7 @@ impl EditorApp {
             || self.confirm.is_some()
             || self.error.is_some()
             || self.show_help
+            || self.relief.busy()
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -363,17 +461,33 @@ impl EditorApp {
         } else if pressed(&EXPORT) {
             self.start_export();
         }
-        for (tool, _, key, _) in TOOLS {
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
-                self.tool = tool;
+        let key = |key| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key));
+        if key(Key::V) {
+            self.set_flat_view(!self.camera.flat);
+        }
+        match self.mode {
+            Mode::Brushes => {
+                for (tool, _, shortcut, _) in TOOLS {
+                    if key(shortcut) {
+                        self.tool = tool;
+                    }
+                }
             }
+            Mode::Elements => {
+                if key(Key::Delete) || key(Key::Backspace) {
+                    self.remove_selected();
+                } else if key(Key::Escape) {
+                    self.elements.selected = None;
+                }
+            }
+            Mode::Relief => {}
         }
     }
 
     fn start_export(&mut self) {
         if self.exporting.is_none() {
             // Maille proposée : la plus fine qui garde un fichier raisonnable.
-            let field = &self.project.field;
+            let field = self.project.terrain.field();
             let step = (1..).find(|&s| stl::triangle_count(field, s) <= 4_000_000);
             self.export_step = step;
         }
@@ -425,17 +539,23 @@ impl EditorApp {
                 }
             });
             ui.menu_button("Édition", |ui| {
-                if item(ui, "Annuler", Some(&UNDO), self.history.can_undo()) {
+                if item(ui, "Annuler", Some(&UNDO), self.project.terrain.can_undo()) {
                     self.undo();
                 }
-                if item(ui, "Rétablir", Some(&REDO), self.history.can_redo()) {
+                if item(ui, "Rétablir", Some(&REDO), self.project.terrain.can_redo()) {
                     self.redo();
                 }
             });
             ui.menu_button("Affichage", |ui| {
                 if item(ui, "Recadrer la vue", None, true) {
-                    let f = &self.project.field;
-                    self.camera = Camera::framing(f.width_mm(), f.depth_mm());
+                    self.frame_view();
+                }
+                let mut flat = self.camera.flat;
+                if ui
+                    .checkbox(&mut flat, format!("Vue de dessus  ({})", Key::V.name()))
+                    .changed()
+                {
+                    self.set_flat_view(flat);
                 }
                 ui.checkbox(&mut self.height_colors, "Couleurs selon la hauteur");
                 ui.checkbox(&mut self.show_grid, "Grille de 1 cm");
@@ -451,7 +571,39 @@ impl EditorApp {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().slider_width = 130.0;
         ui.add_space(6.0);
-        ui.strong("Pinceau");
+        ui.horizontal(|ui| {
+            for (mode, name, hint) in [
+                (Mode::Brushes, "Pinceaux", "Modeler à la main"),
+                (
+                    Mode::Elements,
+                    "Points",
+                    "Poser des points, des droites et des ondes",
+                ),
+                (
+                    Mode::Relief,
+                    "Relief",
+                    "Générer, éroder ou importer tout le terrain",
+                ),
+            ] {
+                let button = egui::Button::selectable(self.mode == mode, name)
+                    .min_size(egui::vec2(0.0, 26.0));
+                if ui.add(button).on_hover_text(hint).clicked() {
+                    self.set_mode(mode);
+                }
+            }
+        });
+        ui.separator();
+        match self.mode {
+            Mode::Brushes => self.brush_panel(ui),
+            Mode::Elements => self.elements_panel(ui),
+            Mode::Relief => self.relief_panel(ui),
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        self.terrain_panel(ui);
+    }
+
+    fn brush_panel(&mut self, ui: &mut egui::Ui) {
         for (tool, name, key, hint) in TOOLS {
             let label = format!("{name}  ({})", key.name());
             let button = egui::Button::selectable(self.tool == tool, label)
@@ -470,7 +622,9 @@ impl EditorApp {
                 .suffix(" mm"),
         )
         .on_hover_text("Ctrl + molette");
-        if matches!(self.tool, Tool::Raise | Tool::Lower) {
+        if self.tool == Tool::Ramp {
+            ui.label(RichText::new("Glissez du départ à l'arrivée.").weak());
+        } else if matches!(self.tool, Tool::Raise | Tool::Lower | Tool::Noise) {
             ui.label("Vitesse");
             ui.add(
                 egui::Slider::new(&mut self.brush.speed, 0.5..=100.0)
@@ -490,6 +644,14 @@ impl EditorApp {
             );
             self.brush.force = percent / 100.0;
         }
+        if self.tool == Tool::Noise {
+            ui.label("Taille des bosses");
+            length_slider(ui, &mut self.brush.grain_mm, 0.5..=50.0);
+        }
+        if self.tool == Tool::Terrace {
+            ui.label("Hauteur d'une marche");
+            length_slider(ui, &mut self.brush.terrace_mm, 0.2..=50.0);
+        }
         ui.add_space(4.0);
         ui.label("Bord");
         ui.horizontal_wrapped(|ui| {
@@ -507,11 +669,11 @@ impl EditorApp {
             ui.selectable_value(&mut self.brush.tip, Tip::Round, "Ronde");
             ui.selectable_value(&mut self.brush.tip, Tip::Square, "Carrée");
         });
+    }
 
-        ui.add_space(8.0);
-        ui.separator();
+    fn terrain_panel(&mut self, ui: &mut egui::Ui) {
         ui.strong("Terrain");
-        let field = &self.project.field;
+        let field = self.project.terrain.field();
         let (lo, hi) = field.min_max();
         egui::Grid::new("terrain").num_columns(2).show(ui, |ui| {
             let mut row = |name: &str, value: String| {
@@ -557,19 +719,19 @@ impl EditorApp {
     }
 
     fn limits_panel(&mut self, ui: &mut egui::Ui) {
-        let mut on = self.project.limits.is_some();
+        let current = self.project.terrain.limits();
+        let mut on = current.is_some();
         if ui
             .checkbox(&mut on, "Limiter la hauteur")
-            .on_hover_text("Les pinceaux ne dépassent pas ces hauteurs")
+            .on_hover_text("Les outils ne dépassent pas ces hauteurs")
             .changed()
         {
-            self.project.limits = on.then_some(self.last_limits);
-            self.modified = true;
+            self.set_limits(on.then_some(self.last_limits));
         }
-        let Some(limits) = &mut self.project.limits else {
+        let Some(mut limits) = self.project.terrain.limits() else {
             return;
         };
-        let before = *limits;
+        let before = limits;
         egui::Grid::new("limites").num_columns(2).show(ui, |ui| {
             let height = |ui: &mut egui::Ui, value: &mut f32, range| {
                 ui.add(
@@ -589,11 +751,12 @@ impl EditorApp {
             let ceiling = limits.max_mm - MIN_GAP_MM;
             height(ui, &mut limits.min_mm, -LIMIT_RANGE_MM..=ceiling);
         });
-        let limits = *limits;
-        self.last_limits = limits;
-        self.modified |= limits != before;
+        if limits != before {
+            self.last_limits = limits;
+            self.set_limits(Some(limits));
+        }
         ui.label(RichText::new("0 mm = sol de départ").weak());
-        let (lo, hi) = self.project.field.min_max();
+        let (lo, hi) = self.project.terrain.field().min_max();
         if !limits.contains((lo, hi)) {
             ui.colored_label(WARNING, "Le relief actuel dépasse ces limites.");
         }
@@ -608,11 +771,16 @@ impl EditorApp {
             .on_disabled_hover_text("Le terrain est plat : il n'y a rien à étirer.");
         if stretch.clicked() {
             self.end_stroke();
-            if let Some(rect) = limits.stretch(&mut self.project.field, &mut self.history) {
-                self.upload(rect);
-                self.modified = true;
-            }
+            let dirty = self.project.terrain.stretch(limits);
+            self.changed(dirty);
         }
+    }
+
+    fn set_limits(&mut self, limits: Option<Limits>) {
+        self.end_stroke();
+        self.modified = true;
+        let dirty = self.project.terrain.set_limits(limits);
+        self.changed(dirty);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -648,94 +816,58 @@ impl EditorApp {
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return;
         }
-        let aspect = rect.width() / rect.height();
-        let (modifiers, now) = ui.input(|i| (i.modifiers, i.time));
+        self.aspect = rect.width() / rect.height();
 
         let delta = response.drag_delta();
         let delta = Vec2::new(delta.x, delta.y);
-        if response.dragged_by(egui::PointerButton::Secondary) {
+        if response.dragged_by(egui::PointerButton::Secondary) && !self.camera.flat {
             self.camera.orbit(delta);
-        } else if response.dragged_by(egui::PointerButton::Middle) {
+        } else if response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary)
+        {
             self.camera.pan(delta, rect.height());
         }
 
         // Position visée sur le terrain.
         self.hover = response.hover_pos().and_then(|p| {
-            let ndc = Vec2::new(
-                (p.x - rect.left()) / rect.width() * 2.0 - 1.0,
-                1.0 - (p.y - rect.top()) / rect.height() * 2.0,
-            );
-            let (origin, dir) = self.camera.ray(ndc, aspect);
-            self.project.field.raycast(origin, dir)
+            let (origin, dir) = self.ray(rect, p);
+            self.project.terrain.field().raycast(origin, dir)
         });
 
         if response.hovered() {
             // Avec Ctrl, egui transforme la molette en zoom.
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
             if pinch != 1.0 {
-                self.brush.radius_mm = (self.brush.radius_mm * pinch).clamp(0.5, 250.0);
+                match self.mode {
+                    Mode::Brushes => {
+                        self.brush.radius_mm = (self.brush.radius_mm * pinch).clamp(0.5, 250.0);
+                    }
+                    Mode::Elements => self.resize_selected(pinch),
+                    Mode::Relief => {}
+                }
             } else if scroll != 0.0 {
                 self.camera.zoom((-scroll * 0.003).exp(), self.hover);
             }
         }
 
-        // Maj lisse, Ctrl inverse élever et abaisser.
-        let tool = match self.tool {
-            _ if modifiers.shift => Tool::Smooth,
-            Tool::Raise if modifiers.command => Tool::Lower,
-            Tool::Lower if modifiers.command => Tool::Raise,
-            t => t,
-        };
         let primary = response.is_pointer_button_down_on()
             && ui.input(|i| i.pointer.primary_down())
             && !ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
-        if primary {
-            if let Some(p) = self.hover {
-                let at = p.truncate();
-                // Temps réel écoulé : le geste garde la même vitesse sur une
-                // machine lente. Une longue pause de l'application est ignorée.
-                let dt = match self.stroke {
-                    Some(_) => (now - self.stroke_time).clamp(0.0, 0.25) as f32,
-                    None => 1.0 / 60.0,
-                };
-                self.stroke_time = now;
-                let field = &mut self.project.field;
-                let stroke = self
-                    .stroke
-                    .get_or_insert_with(|| Stroke::begin(field, &mut self.history, at));
-                let brush = Brush {
-                    limits: self.project.limits,
-                    ..self.brush
-                };
-                let dirty = stroke.advance(field, &mut self.history, &brush, tool, at, dt);
-                if let Some(rect) = dirty {
-                    self.upload(rect);
-                }
+        let cursor = match self.mode {
+            Mode::Brushes => self.use_brush(ui, rect, primary),
+            Mode::Elements => {
+                self.use_elements(ui, rect, &response, primary);
+                None
             }
-            // L'effet continue tant que le bouton reste enfoncé.
-            ui.ctx().request_repaint();
-        } else {
-            self.end_stroke();
-        }
-
-        let color = match tool {
-            Tool::Raise => Vec3::new(1.0, 0.45, 0.05),
-            Tool::Lower => Vec3::new(0.10, 0.35, 1.0),
-            Tool::Smooth => Vec3::new(0.10, 0.80, 0.55),
-            Tool::Flatten => Vec3::new(0.80, 0.75, 0.10),
+            Mode::Relief => None,
         };
         let scale = ui.pixels_per_point();
         let scene = Scene {
             camera: self.camera,
             viewport_px: Vec2::new(rect.width(), rect.height()) * scale,
             base_mm: self.project.base_mm,
-            min_max: self.project.field.min_max(),
-            cursor: self.hover.map(|p| Cursor {
-                center_mm: p.truncate(),
-                radius_mm: self.brush.radius_mm,
-                square: self.brush.tip == Tip::Square,
-                color,
-            }),
+            min_max: self.project.terrain.field().min_max(),
+            cursor,
             height_colors: self.height_colors,
             grid_mm: self.show_grid.then_some(10.0),
         };
@@ -745,11 +877,136 @@ impl EditorApp {
             rect,
             Paint { scene },
         ));
+        let painter = ui.painter_at(rect);
+        match self.mode {
+            Mode::Brushes => {
+                if let (Some(a), Some(b)) = (self.ramp_from, self.hover) {
+                    self.draw_path(&painter, rect, &[a, b.truncate()], RAMP_STROKE);
+                }
+            }
+            Mode::Elements => self.draw_elements(&painter, rect),
+            Mode::Relief => {}
+        }
+    }
+
+    /// Un coup de pinceau, et le contour à dessiner sous la souris.
+    fn use_brush(&mut self, ui: &egui::Ui, view: egui::Rect, primary: bool) -> Option<Cursor> {
+        let (modifiers, now) = ui.input(|i| (i.modifiers, i.time));
+        // Maj lisse, Ctrl inverse élever et abaisser.
+        let tool = match self.tool {
+            _ if modifiers.shift && self.ramp_from.is_none() => Tool::Smooth,
+            Tool::Raise if modifiers.command => Tool::Lower,
+            Tool::Lower if modifiers.command => Tool::Raise,
+            t => t,
+        };
+        if primary && tool == Tool::Ramp && self.stroke.is_none() {
+            if self.ramp_from.is_none() {
+                // La souris a pu avancer depuis le clic.
+                let start = ui.input(|i| i.pointer.press_origin());
+                self.ramp_from = start
+                    .map(|p| self.ray(view, p))
+                    .and_then(|(origin, dir)| self.project.terrain.field().raycast(origin, dir))
+                    .map(|p| p.truncate());
+            }
+        } else if primary {
+            if let Some(p) = self.hover {
+                let at = p.truncate();
+                // Temps réel écoulé : le geste garde la même vitesse sur une
+                // machine lente. Une longue pause de l'application est ignorée.
+                let dt = match self.stroke {
+                    Some(_) => (now - self.stroke_time).clamp(0.0, 0.25) as f32,
+                    None => 1.0 / 60.0,
+                };
+                self.stroke_time = now;
+                let terrain = &mut self.project.terrain;
+                let stroke = self.stroke.get_or_insert_with(|| terrain.begin_stroke(at));
+                let dirty = terrain.advance(stroke, &self.brush, tool, at, dt);
+                self.changed(dirty);
+            }
+            // L'effet continue tant que le bouton reste enfoncé.
+            ui.ctx().request_repaint();
+        } else {
+            if let (Some(a), Some(b)) = (self.ramp_from.take(), self.hover) {
+                let dirty = self.project.terrain.ramp(&self.brush, a, b.truncate());
+                self.changed(dirty);
+            }
+            if self.stroke.is_some() {
+                self.end_stroke();
+            }
+        }
+
+        let color = match tool {
+            Tool::Raise => Vec3::new(1.0, 0.45, 0.05),
+            Tool::Lower => Vec3::new(0.10, 0.35, 1.0),
+            Tool::Smooth => Vec3::new(0.10, 0.80, 0.55),
+            Tool::Flatten => Vec3::new(0.80, 0.75, 0.10),
+            Tool::Noise => Vec3::new(0.75, 0.30, 0.90),
+            Tool::Terrace => Vec3::new(0.95, 0.60, 0.45),
+            Tool::Ramp => Vec3::new(0.90, 0.90, 0.90),
+        };
+        self.hover.map(|p| Cursor {
+            center_mm: p.truncate(),
+            radius_mm: self.brush.radius_mm,
+            // Le passage d'une pente a toujours des bouts ronds.
+            square: self.brush.tip == Tip::Square && tool != Tool::Ramp,
+            color,
+        })
+    }
+
+    /// Rayon qui passe par un point de la fenêtre.
+    fn ray(&self, view: egui::Rect, p: egui::Pos2) -> (Vec3, Vec3) {
+        let ndc = Vec2::new(
+            (p.x - view.left()) / view.width() * 2.0 - 1.0,
+            1.0 - (p.y - view.top()) / view.height() * 2.0,
+        );
+        self.camera.ray(ndc, self.aspect)
+    }
+
+    /// Place dans la fenêtre d'un point du plan, posé sur le relief.
+    fn on_screen(&self, view: egui::Rect, p: Vec2) -> Option<egui::Pos2> {
+        let z = self.project.terrain.field().sample(p.x, p.y);
+        let q = self.camera.view_proj(self.aspect) * p.extend(z).extend(1.0);
+        (q.w > 1e-3).then(|| {
+            egui::pos2(
+                view.left() + (q.x / q.w + 1.0) * 0.5 * view.width(),
+                view.top() + (1.0 - q.y / q.w) * 0.5 * view.height(),
+            )
+        })
+    }
+
+    /// Ligne qui suit le relief entre des points du plan.
+    fn draw_path(
+        &self,
+        painter: &egui::Painter,
+        view: egui::Rect,
+        path: &[Vec2],
+        stroke: egui::Stroke,
+    ) {
+        let mut line = Vec::new();
+        for pair in path.windows(2) {
+            // Vu de dessus, une ligne droite le reste.
+            let parts = if self.camera.flat {
+                1
+            } else {
+                (pair[0].distance(pair[1]) / 2.0).clamp(1.0, 200.0) as usize
+            };
+            for i in 0..=parts {
+                match self.on_screen(view, pair[0].lerp(pair[1], i as f32 / parts as f32)) {
+                    Some(p) => line.push(p),
+                    None => {
+                        painter.line(std::mem::take(&mut line), stroke);
+                    }
+                }
+            }
+        }
+        painter.line(line, stroke);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.new_terrain_dialog(ctx);
         self.export_dialog(ctx);
+        self.import_dialog(ctx);
+        self.job_dialog(ctx);
 
         if let Some(action) = self.confirm.clone() {
             let modal = egui::Modal::new(egui::Id::unique("confirmer")).show(ctx, |ui| {
@@ -785,13 +1042,24 @@ impl EditorApp {
                     .show(ui, |ui| {
                         for (key, effect) in [
                             ("Clic gauche", "Utiliser le pinceau"),
-                            ("Clic droit + glisser", "Tourner autour du terrain"),
+                            (
+                                "Clic droit + glisser",
+                                "Tourner, ou déplacer la vue de dessus",
+                            ),
                             ("Clic molette + glisser", "Déplacer la vue"),
                             ("Molette", "Zoomer vers la souris"),
-                            ("Ctrl + molette", "Changer le rayon du pinceau"),
+                            ("Ctrl + molette", "Changer le rayon ou la longueur d'onde"),
                             ("Maj + clic", "Lisser, quel que soit l'outil"),
                             ("Ctrl + clic", "Inverser élever et abaisser"),
                             ("E, B, L, A", "Élever, abaisser, lisser, aplanir"),
+                            ("N, T, P", "Bruit, terrasses, pente"),
+                            ("V", "Vue de dessus ou vue 3D"),
+                            (
+                                "Mode Points : clic",
+                                "Poser, choisir ou déplacer un élément",
+                            ),
+                            ("Mode Points : Maj", "Aligner une droite tous les 15°"),
+                            ("Suppr", "Supprimer l'élément choisi"),
                         ] {
                             ui.strong(key);
                             ui.label(effect);
@@ -901,7 +1169,7 @@ impl EditorApp {
             return;
         };
         let mut choose = false;
-        let field = &self.project.field;
+        let field = self.project.terrain.field();
         let base_mm = &mut self.project.base_mm;
         let mut base_changed = false;
         let modal = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
@@ -980,6 +1248,40 @@ impl EditorApp {
     }
 }
 
+/// Réglage d'une longueur, plus précis pour les petites valeurs.
+fn length_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    ui.add(
+        egui::Slider::new(value, range)
+            .custom_parser(parse_number)
+            .logarithmic(true)
+            .fixed_decimals(1)
+            .suffix(" mm"),
+    )
+}
+
+/// Réglage d'une part, affichée en pour cent.
+fn percent_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    let mut percent = *value * 100.0;
+    let response = ui.add(
+        egui::Slider::new(&mut percent, *range.start() * 100.0..=*range.end() * 100.0)
+            .custom_parser(parse_number)
+            .fixed_decimals(0)
+            .suffix(" %"),
+    );
+    if response.changed() {
+        *value = percent / 100.0;
+    }
+    response
+}
+
 /// Lit un nombre écrit avec une virgule ou un point.
 fn parse_number(text: &str) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1008,10 +1310,12 @@ impl eframe::App for EditorApp {
             self.confirm = Some(Pending::Quit);
         }
         let mark = if self.modified { "*" } else { "" };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "{}{mark} - Terrain for Maker",
-            self.file_stem()
-        )));
+        let title = format!("{}{mark} - Terrain for Maker", self.file_stem());
+        // Chaque commande redessine la fenêtre : rien à envoyer sans changement.
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
 
         egui::Panel::top("menus").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("etat").show(ui, |ui| self.status_bar(ui));
@@ -1022,12 +1326,26 @@ impl eframe::App for EditorApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        // Un réglage à la souris ou à la molette forme une seule étape.
+        if ctx.input(|i| !i.pointer.any_down() && i.zoom_delta() == 1.0) {
+            self.modified |= self.project.terrain.commit();
+        }
         self.dialogs(&ctx);
+
+        // Un clic peut changer ce qui était déjà dessiné, comme l'onglet choisi.
+        let moved = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
+        if ctx.input(|i| i.events.iter().any(|e| !moved(e))) {
+            ctx.request_repaint();
+        }
 
         if std::mem::take(&mut self.reload) {
             let mut guard = self.render.renderer.write();
             if let Some(r) = guard.callback_resources.get_mut::<TerrainRenderer>() {
-                r.load(&self.render.device, &self.render.queue, &self.project.field);
+                r.load(
+                    &self.render.device,
+                    &self.render.queue,
+                    self.project.terrain.field(),
+                );
             }
         }
     }
