@@ -184,49 +184,115 @@ fn add(field: &mut Heightfield, brush: &Brush, center: Vec2, rect: Rect, amount:
 /// avec le pinceau : l'effet reste visible même sur un terrain très fin.
 fn smooth(field: &mut Heightfield, brush: &Brush, center: Vec2, rect: Rect, dt: f32) {
     let kernel = ((brush.radius_mm / field.spacing() * 0.12).round() as usize).max(1);
-    let blurred = blur(field, rect, kernel);
+    let soft = Blurred::new(field, rect, kernel);
+    // Position de chaque colonne dans la grille floue.
+    let columns: Vec<(usize, f32)> = (rect.x0..rect.x1)
+        .map(|x| soft.locate(x - soft.origin.0, soft.width))
+        .collect();
     let rate = blend_rate(brush.force, dt);
-    let (cols, s, width) = (field.cols(), field.spacing(), rect.width());
+    let (cols, s) = (field.cols(), field.spacing());
     field.data_mut()[rect.y0 * cols..rect.y1 * cols]
         .par_chunks_mut(cols)
         .with_min_len(16)
-        .zip(blurred.par_chunks(width))
         .enumerate()
-        .for_each(|(i, (line, soft))| {
-            let dy = (rect.y0 + i) as f32 * s - center.y;
-            for ((h, &b), x) in line[rect.x0..rect.x1].iter_mut().zip(soft).zip(rect.x0..) {
+        .for_each_init(Vec::new, |row, (i, line)| {
+            let y = rect.y0 + i;
+            soft.row(y - soft.origin.1, row);
+            let dy = y as f32 * s - center.y;
+            for ((h, &(k, t)), x) in line[rect.x0..rect.x1]
+                .iter_mut()
+                .zip(&columns)
+                .zip(rect.x0..)
+            {
                 let w = brush.weight(Vec2::new(x as f32 * s - center.x, dy));
+                let b = row[k] + (row[k + 1] - row[k]) * t;
                 *h += (b - *h) * (w * rate);
             }
         });
 }
 
-/// Deux flous en boîte successifs, proches d'un flou gaussien.
-fn blur(field: &Heightfield, rect: Rect, kernel: usize) -> Vec<f32> {
-    let margin = kernel * 2;
-    let ext = Rect {
-        x0: rect.x0.saturating_sub(margin),
-        y0: rect.y0.saturating_sub(margin),
-        x1: (rect.x1 + margin).min(field.cols()),
-        y1: (rect.y1 + margin).min(field.rows()),
-    };
-    let (w, h) = (ext.width(), ext.height());
-    let mut a: Vec<f32> = Vec::with_capacity(w * h);
-    for y in ext.y0..ext.y1 {
-        a.extend_from_slice(&field.data()[y * field.cols() + ext.x0..y * field.cols() + ext.x1]);
-    }
-    let mut b = vec![0.0; w * h];
-    blur_lines(&mut a, w, kernel);
-    transpose(&a, &mut b, w);
-    blur_lines(&mut b, h, kernel);
-    transpose(&b, &mut a, h);
+/// Copie floue d'une zone du terrain. Un flou large se calcule sur une grille
+/// réduite : le résultat est presque le même, pour bien moins de travail.
+struct Blurred {
+    /// Premier échantillon du terrain couvert.
+    origin: (usize, usize),
+    /// Échantillons du terrain par point de la grille, sur chaque axe.
+    factor: usize,
+    width: usize,
+    height: usize,
+    data: Vec<f32>,
+}
 
-    let mut out = Vec::with_capacity(rect.width() * rect.height());
-    for y in rect.y0 - ext.y0..rect.y1 - ext.y0 {
-        let start = y * w + rect.x0 - ext.x0;
-        out.extend_from_slice(&a[start..start + rect.width()]);
+impl Blurred {
+    fn new(field: &Heightfield, rect: Rect, kernel: usize) -> Self {
+        let factor = (kernel / 4).max(1);
+        // Une marge évite que le bord de la zone influence le résultat.
+        let margin = kernel * 2 + factor;
+        let ext = Rect {
+            x0: rect.x0.saturating_sub(margin),
+            y0: rect.y0.saturating_sub(margin),
+            x1: (rect.x1 + margin).min(field.cols()),
+            y1: (rect.y1 + margin).min(field.rows()),
+        };
+        let width = ext.width().div_ceil(factor);
+        let height = ext.height().div_ceil(factor);
+        let (cols, heights) = (field.cols(), field.data());
+        let mut data = vec![0.0; width * height];
+        data.par_chunks_mut(width)
+            .with_min_len(16usize.div_ceil(factor))
+            .enumerate()
+            .for_each(|(j, line)| {
+                let y0 = ext.y0 + j * factor;
+                let rows = y0..(y0 + factor).min(ext.y1);
+                for y in rows.clone() {
+                    let source = &heights[y * cols + ext.x0..y * cols + ext.x1];
+                    for (mean, block) in line.iter_mut().zip(source.chunks(factor)) {
+                        *mean += block.iter().sum::<f32>() / (block.len() * rows.len()) as f32;
+                    }
+                }
+            });
+
+        let kernel = (kernel / factor).max(1);
+        let mut turned = vec![0.0; width * height];
+        blur_lines(&mut data, width, kernel);
+        transpose(&data, &mut turned, width);
+        blur_lines(&mut turned, height, kernel);
+        transpose(&turned, &mut data, height);
+        Self {
+            origin: (ext.x0, ext.y0),
+            factor,
+            width,
+            height,
+            data,
+        }
     }
-    out
+
+    /// Point de la grille qui précède un échantillon, et avancée vers le
+    /// suivant.
+    fn locate(&self, sample: usize, count: usize) -> (usize, f32) {
+        let f = self.factor as f32;
+        let p = ((sample as f32 + 0.5) / f - 0.5).clamp(0.0, (count - 1) as f32);
+        let k = (p as usize).min(count.saturating_sub(2));
+        (k, p - k as f32)
+    }
+
+    /// Ligne de la grille interpolée à la hauteur d'un échantillon.
+    fn row(&self, sample: usize, out: &mut Vec<f32>) {
+        let (k, t) = self.locate(sample, self.height);
+        let line = |j: usize| {
+            let j = j.min(self.height - 1);
+            &self.data[j * self.width..(j + 1) * self.width]
+        };
+        out.clear();
+        out.extend(
+            line(k)
+                .iter()
+                .zip(line(k + 1))
+                .map(|(a, b)| a + (b - a) * t),
+        );
+        // La dernière colonne garde toujours un voisin.
+        out.push(out[self.width - 1]);
+    }
 }
 
 fn blur_lines(data: &mut [f32], width: usize, kernel: usize) {
@@ -350,6 +416,26 @@ mod tests {
             assert!(f.get(x, 50).abs() < 0.3, "{}", f.get(x, 50));
         }
         assert_eq!(f.get(0, 0).abs(), 1.0);
+    }
+
+    #[test]
+    fn a_wide_brush_does_not_shift_or_bend_a_slope() {
+        // À cette taille, le flou passe par la grille réduite.
+        let data = (0..601 * 601)
+            .map(|i| (i % 601) as f32 * 0.05 + (i / 601) as f32 * 0.02)
+            .collect();
+        let mut f = Heightfield::from_data(601, 601, 0.2, data);
+        let brush = Brush {
+            radius_mm: 40.0,
+            force: 1.0,
+            falloff: Falloff::Hard,
+            ..Default::default()
+        };
+        run(&mut f, &brush, Tool::Smooth, &[Vec2::splat(60.0)], 30);
+        for i in 200..400 {
+            let expected = i as f32 * 0.07;
+            assert!((f.get(i, i) - expected).abs() < 0.01, "{i}");
+        }
     }
 
     #[test]
