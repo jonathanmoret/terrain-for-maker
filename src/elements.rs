@@ -1,12 +1,15 @@
-//! Couche d'éléments posés sur le plan : des points et des droites, qui
-//! soulèvent le sol autour d'eux ou d'où partent des ondes. Ils restent
-//! modifiables et ne se mélangent pas au travail des pinceaux.
+//! Couche d'éléments posés sur le plan : des points, des droites et des courbes
+//! de Bézier, qui soulèvent le sol autour d'eux ou d'où partent des ondes. Ils
+//! restent modifiables et ne se mélangent pas au travail des pinceaux.
 
+use crate::bezier::{Bezier, Path};
 use crate::heightfield::{Heightfield, Rect, accumulate};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ELEMENTS: usize = 5_000;
+/// Points d'ancrage de toutes les courbes réunies.
+pub const MAX_NODES: usize = 20_000;
 pub const MIN_RADIUS_MM: f32 = 1.0;
 pub const MAX_RADIUS_MM: f32 = 500.0;
 pub const MAX_HEIGHT_MM: f32 = 300.0;
@@ -187,7 +190,7 @@ impl Wave {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bump {
     pub height_mm: f32,
-    /// Distance de diffusion, de chaque côté pour une droite.
+    /// Distance de diffusion, de chaque côté pour une droite ou une courbe.
     pub radius_mm: f32,
     pub curve: Curve,
 }
@@ -247,7 +250,7 @@ impl Effect {
 }
 
 /// Endroit d'où l'effet se diffuse.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     Point([f32; 2]),
@@ -257,6 +260,7 @@ pub enum Origin {
         /// La droite continue au-delà de ses deux points, jusqu'aux bords.
         endless: bool,
     },
+    Bezier(Bezier),
 }
 
 impl Origin {
@@ -268,31 +272,42 @@ impl Origin {
         }
     }
 
-    /// Point de la droite le plus proche de `p`, ou le point lui-même.
-    pub fn nearest(&self, p: Vec2) -> Vec2 {
+    pub fn distance(&self, p: Vec2) -> f32 {
         match *self {
-            Origin::Point(a) => a.into(),
+            Origin::Point(a) => p.distance(a.into()),
             Origin::Line { a, b, endless } => {
                 let (a, ab) = (Vec2::from(a), Vec2::from(b) - Vec2::from(a));
                 let length2 = ab.length_squared();
                 if length2 < 1e-12 {
-                    return a;
+                    return p.distance(a);
                 }
                 let t = (p - a).dot(ab) / length2;
-                a + ab * if endless { t } else { t.clamp(0.0, 1.0) }
+                p.distance(a + ab * if endless { t } else { t.clamp(0.0, 1.0) })
             }
+            // Pour de nombreux calculs, garder plutôt le même `Path`.
+            Origin::Bezier(ref b) => Path::new(b)
+                .nearest(p, f32::INFINITY)
+                .map_or(f32::INFINITY, |place| place.distance),
         }
     }
 
-    pub fn distance(&self, p: Vec2) -> f32 {
-        p.distance(self.nearest(p))
+    /// Rectangle qui contient l'élément, sans le prolongement d'une droite.
+    fn bounds(&self) -> (Vec2, Vec2) {
+        match self {
+            Origin::Point(a) => (Vec2::from(*a), Vec2::from(*a)),
+            Origin::Line { a, b, .. } => {
+                let (a, b) = (Vec2::from(*a), Vec2::from(*b));
+                (a.min(b), a.max(b))
+            }
+            Origin::Bezier(b) => b.bounds(),
+        }
     }
 
-    /// Extrémités, confondues pour un point.
-    pub fn ends(&self) -> [Vec2; 2] {
-        match *self {
-            Origin::Point(a) => [a.into(); 2],
-            Origin::Line { a, b, .. } => [a.into(), b.into()],
+    /// Nombre de points d'ancrage d'une courbe.
+    pub fn node_count(&self) -> usize {
+        match self {
+            Origin::Bezier(b) => b.nodes.len(),
+            _ => 0,
         }
     }
 
@@ -304,17 +319,21 @@ impl Origin {
                 shift(a);
                 shift(b);
             }
+            Origin::Bezier(b) => b.nodes.iter_mut().for_each(|n| shift(&mut n.at)),
         }
     }
 
     fn is_valid(&self) -> bool {
-        self.ends()
-            .iter()
-            .all(|p| p.is_finite() && p.abs().max_element() < 1e5)
+        let valid = |p: &[f32; 2]| p.iter().all(|v| v.is_finite() && v.abs() < 1e5);
+        match self {
+            Origin::Point(a) => valid(a),
+            Origin::Line { a, b, .. } => valid(a) && valid(b),
+            Origin::Bezier(b) => b.is_valid(),
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Element {
     pub origin: Origin,
     pub effect: Effect,
@@ -330,8 +349,8 @@ impl Element {
         let endless = matches!(self.origin, Origin::Line { endless: true, .. });
         match self.effect.reach_mm() {
             Some(reach) if !endless => {
-                let [a, b] = self.origin.ends();
-                field.rect_between(a.min(b) - reach, a.max(b) + reach)
+                let (lo, hi) = self.origin.bounds();
+                field.rect_between(lo - reach, hi + reach)
             }
             _ => Some(field.full_rect()),
         }
@@ -358,7 +377,18 @@ pub struct Layer {
 
 impl Layer {
     pub fn is_valid(&self) -> bool {
-        self.elements.len() <= MAX_ELEMENTS && self.elements.iter().all(Element::is_valid)
+        self.elements.len() <= MAX_ELEMENTS
+            && self.node_count() <= MAX_NODES
+            && self.elements.iter().all(Element::is_valid)
+    }
+
+    fn node_count(&self) -> usize {
+        self.elements.iter().map(|e| e.origin.node_count()).sum()
+    }
+
+    /// Il reste de la place pour ces éléments et ces points d'ancrage.
+    pub fn has_room(&self, elements: usize, nodes: usize) -> bool {
+        self.elements.len() + elements <= MAX_ELEMENTS && self.node_count() + nodes <= MAX_NODES
     }
 
     /// Zone où ces deux versions de la couche peuvent donner un autre relief.
@@ -393,6 +423,9 @@ impl Layer {
 
 struct Prepared {
     origin: Origin,
+    /// La courbe, si c'en est une.
+    path: Option<Path>,
+    bounds: (Vec2, Vec2),
     wave: bool,
     reach: f32,
     /// Hauteurs selon la distance, à intervalle régulier.
@@ -403,16 +436,25 @@ struct Prepared {
 
 impl Prepared {
     fn new(element: &Element, field: &Heightfield, rect: Rect) -> Self {
-        // La distance la plus grande est atteinte dans un coin.
-        let corner = |x: usize, y: usize| {
-            element
-                .origin
-                .distance(Vec2::new(x as f32, y as f32) * field.spacing())
+        let path = match &element.origin {
+            Origin::Bezier(b) => Some(Path::new(b)),
+            _ => None,
         };
-        let farthest = corner(rect.x0, rect.y0)
-            .max(corner(rect.x1, rect.y0))
-            .max(corner(rect.x0, rect.y1))
-            .max(corner(rect.x1, rect.y1));
+        let corner = |x: usize, y: usize| Vec2::new(x as f32, y as f32) * field.spacing();
+        let (lo, hi) = (corner(rect.x0, rect.y0), corner(rect.x1, rect.y1));
+        let farthest = match &path {
+            // La distance la plus grande peut être atteinte n'importe où, par
+            // exemple au milieu d'une boucle. Celle-ci la dépasse toujours.
+            Some(path) => {
+                let center = path.nearest(lo.midpoint(hi), f32::INFINITY);
+                center.map_or(0.0, |c| c.distance) + lo.distance(hi) / 2.0
+            }
+            // Elle est atteinte dans un coin.
+            None => [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]
+                .map(|p| element.origin.distance(p))
+                .into_iter()
+                .fold(0.0, f32::max),
+        };
         let reach = element.effect.reach_mm().unwrap_or(farthest + 1.0);
         let step = match &element.effect {
             Effect::Bump(_) => reach / 512.0,
@@ -421,7 +463,9 @@ impl Prepared {
         let used = reach.min(farthest + 1.0);
         let count = (used / step).ceil() as usize + 2;
         Self {
-            origin: element.origin,
+            origin: element.origin.clone(),
+            path,
+            bounds: element.origin.bounds(),
             wave: matches!(element.effect, Effect::Wave(_)),
             reach: used,
             table: (0..count)
@@ -451,7 +495,56 @@ impl Prepared {
                 let half = self.reach * dx.hypot(dy) / dy.abs();
                 (middle - half, middle + half)
             }
+            Origin::Bezier(_) => (self.bounds.0.x - self.reach, self.bounds.1.x + self.reach),
         }
+    }
+
+    fn height(&self, d: f32) -> f32 {
+        let t = d * self.density;
+        let i = (t as usize).min(self.table.len() - 2);
+        self.table[i] + (self.table[i + 1] - self.table[i]) * (t - i as f32)
+    }
+}
+
+/// Côté des blocs de la grille qui partagent les mêmes segments d'une courbe.
+const BLOCK: usize = 16;
+
+/// Mémoire de travail d'un [`Sampler`], à garder d'une ligne à la suivante.
+#[derive(Default)]
+pub struct Scratch(Vec<Near>);
+
+/// Segments d'une courbe à essayer dans chaque bloc d'une bande de lignes.
+#[derive(Default)]
+struct Near {
+    /// Rang de la bande, première colonne et nombre de colonnes.
+    key: Option<[usize; 3]>,
+    segments: Vec<u32>,
+    /// Fin de la liste de chaque bloc.
+    ends: Vec<usize>,
+}
+
+impl Near {
+    fn prepare(&mut self, path: &Path, reach: f32, spacing: f32, key: [usize; 3]) {
+        if self.key.replace(key) == Some(key) {
+            return;
+        }
+        let [band, x0, count] = key;
+        self.segments.clear();
+        self.ends.clear();
+        let half = (BLOCK - 1) as f32 / 2.0;
+        // Un peu plus que le coin du bloc, pour les arrondis.
+        let radius = half * spacing * 1.42;
+        for i in 0..count.div_ceil(BLOCK) {
+            let corner = Vec2::new((x0 + i * BLOCK) as f32, (band * BLOCK) as f32);
+            let center = (corner + half) * spacing;
+            path.candidates(center, radius, reach, &mut self.segments);
+            self.ends.push(self.segments.len());
+        }
+    }
+
+    fn block(&self, i: usize) -> &[u32] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.segments[start..self.ends[i]]
     }
 }
 
@@ -468,27 +561,26 @@ impl Sampler {
     }
 
     /// Écrit dans `out` les hauteurs de la ligne `y`, à partir de la colonne
-    /// `x0`.
-    pub fn row(&self, x0: usize, y: usize, out: &mut [f32]) {
+    /// `x0`. `scratch` ne sert qu'à ce [`Sampler`].
+    pub fn row(&self, scratch: &mut Scratch, x0: usize, y: usize, out: &mut [f32]) {
         out.fill(0.0);
         let strongest = self.combine == Combine::Strongest;
         let mut extremes = vec![[0.0f32; 2]; if strongest { out.len() } else { 0 }];
         let s = self.spacing;
         let y_mm = y as f32 * s;
-        for e in &self.elements {
+        let count = out.len();
+        scratch.0.resize_with(self.elements.len(), Near::default);
+        for (e, near) in self.elements.iter().zip(&mut scratch.0) {
             let (lo, hi) = e.span(y_mm);
             let first = ((lo / s).floor().max(0.0) as usize).max(x0);
             let last = ((hi / s).ceil().max(0.0) as usize)
                 .saturating_add(1)
-                .min(x0 + out.len());
-            for x in first..last {
-                let d = e.origin.distance(Vec2::new(x as f32 * s, y_mm));
+                .min(x0 + count);
+            let mut add = |x: usize, d: f32| {
                 if d >= e.reach {
-                    continue;
+                    return;
                 }
-                let t = d * e.density;
-                let i = (t as usize).min(e.table.len() - 2);
-                let h = e.table[i] + (e.table[i + 1] - e.table[i]) * (t - i as f32);
+                let h = e.height(d);
                 if strongest && !e.wave {
                     let [low, high] = &mut extremes[x - x0];
                     *low = low.min(h);
@@ -496,6 +588,26 @@ impl Sampler {
                 } else {
                     out[x - x0] += h;
                 }
+            };
+            let point = |x: usize| Vec2::new(x as f32 * s, y_mm);
+            let Some(path) = &e.path else {
+                for x in first..last {
+                    add(x, e.origin.distance(point(x)));
+                }
+                continue;
+            };
+            near.prepare(path, e.reach, s, [y / BLOCK, x0, count]);
+            let mut x = first;
+            while x < last {
+                let block = (x - x0) / BLOCK;
+                let end = (x0 + (block + 1) * BLOCK).min(last);
+                let segments = near.block(block);
+                if !segments.is_empty() {
+                    for x in x..end {
+                        add(x, path.distance_among(segments, point(x)));
+                    }
+                }
+                x = end;
             }
         }
         for (h, [low, high]) in out.iter_mut().zip(&extremes) {
@@ -507,6 +619,7 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bezier::Node;
 
     const ALL: [Curve; 6] = [
         Curve::Soft,
@@ -542,7 +655,8 @@ mod tests {
         assert!(layer.is_valid());
         let field = Heightfield::flat(100.0, 100.0, 1.0);
         let mut row = vec![0.0; 101];
-        layer.sampler(&field, field.full_rect()).row(0, y, &mut row);
+        let sampler = layer.sampler(&field, field.full_rect());
+        sampler.row(&mut Scratch::default(), 0, y, &mut row);
         row[x]
     }
 
@@ -613,6 +727,84 @@ mod tests {
             endless,
         };
         assert_eq!(at(&only(bump(level, 30.0)), 100, 30), 30.0);
+    }
+
+    /// Un cercle de 30 mm de rayon, à très peu près.
+    fn circle() -> Origin {
+        let k = 30.0 * 0.552_285;
+        let nodes = [[30.0, 0.0], [0.0, 30.0], [-30.0, 0.0], [0.0, -30.0]]
+            .map(|[x, y]| {
+                let mut node = Node::corner(Vec2::new(50.0 + x, 50.0 + y));
+                node.pull(Vec2::new(-y, x).normalize() * k);
+                node
+            })
+            .to_vec();
+        Origin::Bezier(Bezier {
+            nodes,
+            closed: true,
+        })
+    }
+
+    #[test]
+    fn a_curve_spreads_on_both_sides() {
+        let layer = only(bump(circle(), 30.0));
+        for (x, y, h) in [
+            (80, 50, 30.0),
+            (90, 50, 15.0),
+            (50, 90, 15.0),
+            (50, 30, 15.0),
+            (74, 82, 15.0),
+            (50, 50, 0.0),
+        ] {
+            assert!((at(&layer, x, y) - h).abs() < 0.03, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_wave_leaves_a_curve_and_fills_the_terrain() {
+        // Le centre est l'endroit le plus loin de la courbe, à 30 mm : une onde
+        // et demie, donc un creux.
+        let layer = wave(circle(), Wave::default());
+        for (x, y, h) in [
+            (80, 50, 3.0),
+            (90, 50, -3.0),
+            (100, 50, 3.0),
+            (50, 50, -3.0),
+        ] {
+            assert!((at(&layer, x, y) - h).abs() < 0.03, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_curve_without_handles_acts_like_a_line() {
+        let (a, b) = (Vec2::new(30.0, 20.0), Vec2::new(70.0, 55.0));
+        let curve = Origin::Bezier(Bezier {
+            nodes: vec![Node::corner(a), Node::corner(b)],
+            closed: false,
+        });
+        for effect in [Effect::Bump(Bump::default()), Effect::Wave(Wave::default())] {
+            let layer = |origin| only(Element { origin, effect });
+            let (line, curve) = (layer(Origin::line(a, b)), layer(curve.clone()));
+            for i in 0..=100 {
+                let (x, y) = (i, i * 37 % 101);
+                assert!((at(&line, x, y) - at(&curve, x, y)).abs() < 1e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn too_many_nodes_are_refused() {
+        let curve = |count| {
+            Origin::Bezier(Bezier {
+                nodes: vec![Node::corner(Vec2::ONE); count],
+                closed: false,
+            })
+        };
+        let mut layer = only(bump(curve(MAX_NODES), 1.0));
+        assert!(layer.is_valid() && layer.has_room(1, 0) && !layer.has_room(0, 1));
+        layer.elements.push(bump(curve(2), 1.0));
+        assert!(!layer.is_valid());
+        assert!(!only(bump(curve(1), 1.0)).is_valid());
     }
 
     #[test]
@@ -724,10 +916,10 @@ mod tests {
     #[test]
     fn overlaps_follow_the_chosen_rule_and_waves_always_add() {
         let origin = Origin::Point([50.0, 50.0]);
-        let mut layer = wave(origin, Wave::default());
+        let mut layer = wave(origin.clone(), Wave::default());
         layer
             .elements
-            .extend([30.0, 10.0, -4.0].map(|h| bump(origin, h)));
+            .extend([30.0, 10.0, -4.0].map(|h| bump(origin.clone(), h)));
         assert_eq!(at(&layer, 50, 50), 39.0);
         layer.combine = Combine::Strongest;
         assert_eq!(at(&layer, 50, 50), 29.0);

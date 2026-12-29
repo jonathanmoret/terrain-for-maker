@@ -220,8 +220,7 @@ impl EditorApp {
         self.other_camera = None;
         self.path = path;
         self.last_limits = self.project.terrain.limits().unwrap_or_default();
-        self.elements.selected = None;
-        self.elements.drag = None;
+        self.elements.select(None);
         self.stroke = None;
         self.ramp_from = None;
         self.hover = None;
@@ -372,7 +371,7 @@ impl EditorApp {
             return;
         }
         self.end_stroke();
-        self.elements.drag = None;
+        self.elements.stop();
         // Les points se posent sur un plan, le reste se modèle en volume.
         self.set_flat_view(mode == Mode::Elements);
         self.mode = mode;
@@ -399,6 +398,9 @@ impl EditorApp {
     }
 
     fn undo(&mut self) {
+        if self.elements.undo_start() {
+            return;
+        }
         self.end_stroke();
         let dirty = self.project.terrain.undo();
         self.changed(dirty);
@@ -458,8 +460,10 @@ impl EditorApp {
             Mode::Elements => {
                 if key(Key::Delete) || key(Key::Backspace) {
                     self.remove_selected();
-                } else if key(Key::Escape) {
-                    self.elements.selected = None;
+                } else if key(Key::Enter) {
+                    self.elements.finish_curve();
+                } else if key(Key::Escape) && !self.elements.finish_curve() {
+                    self.elements.select(None);
                 }
             }
             Mode::Relief => {}
@@ -566,7 +570,7 @@ impl EditorApp {
                 (
                     Mode::Elements,
                     "Points",
-                    "Poser des points, des droites et des ondes",
+                    "Poser des points, des droites, des courbes et des ondes",
                 ),
                 (
                     Mode::Relief,
@@ -1042,7 +1046,14 @@ impl EditorApp {
                                 "Mode Points : clic",
                                 "Poser, choisir ou déplacer un élément",
                             ),
-                            ("Mode Points : Maj", "Aligner une droite tous les 15°"),
+                            (
+                                "Mode Points : Maj",
+                                "Aligner une droite ou une poignée tous les 15°",
+                            ),
+                            ("Courbe : glisser", "Arrondir le point posé"),
+                            ("Courbe : Entrée", "Terminer le tracé"),
+                            ("Courbe : double clic", "Ajouter un point sur la courbe"),
+                            ("Courbe : Alt", "Déplacer une poignée sans l'autre"),
                             ("Suppr", "Supprimer l'élément choisi"),
                         ] {
                             ui.strong(key);

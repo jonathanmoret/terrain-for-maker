@@ -3,6 +3,7 @@
 
 use glam::Vec2;
 use std::time::Instant;
+use terrain_for_maker::bezier::{Bezier, Node};
 use terrain_for_maker::brush::{Brush, Tool};
 use terrain_for_maker::elements::{Bump, Effect, Element, Origin, Wave};
 use terrain_for_maker::heightmap::Heightmap;
@@ -52,13 +53,27 @@ fn main() {
     }
 
     let line = Origin::line(Vec2::new(100.0, 100.0), Vec2::new(300.0, 250.0));
-    for (name, effect) in [
-        ("droite", Effect::Bump(Bump::default())),
-        ("onde", Effect::Wave(Wave::default())),
+    // Une courbe de dix points qui serpente sur tout le terrain.
+    let mut bezier = Bezier {
+        nodes: (0..10)
+            .map(|i| Vec2::new(50.0 + 40.0 * i as f32, 150.0 + (i % 2) as f32 * 200.0))
+            .map(Node::corner)
+            .collect(),
+        closed: false,
+    };
+    bezier.smooth_all();
+    let curve = Origin::Bezier(bezier);
+    let bump = Effect::Bump(Bump::default());
+    let wave = Effect::Wave(Wave::default());
+    for (name, origin, effect) in [
+        ("droite", &line, bump),
+        ("onde", &line, wave),
+        ("courbe", &curve, bump),
+        ("onde en courbe", &curve, wave),
     ] {
         terrain.edit_layer(|l| {
             l.elements.push(Element {
-                origin: line,
+                origin: origin.clone(),
                 effect,
             })
         });

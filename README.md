@@ -13,8 +13,8 @@ Sous Windows et Linux, un double clic sur un projet `.terrain` l'ouvre. Sur Mac,
 Modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter pour l'impression 3D, la découpe laser et le tracé.
 
 - Pinceaux : élever, abaisser, lisser, aplanir, bruit, terrasses et pente
-- Points et droites posés sur un plan, avec hauteur, rayon et courbe de diffusion
-- Ondes qui partent d'un point ou d'une droite : longueur d'onde, forme, atténuation ou amplification à chaque longueur d'onde
+- Points, droites et courbes de Bézier posés sur un plan, avec hauteur, rayon et courbe de diffusion
+- Ondes qui partent d'un point, d'une droite ou d'une courbe : longueur d'onde, forme, atténuation ou amplification à chaque longueur d'onde
 - Relief généré (montagnes, collines, île), érosion par la pluie et éboulement, terrasses sur tout le terrain
 - Import d'une image PNG en niveaux de gris, 8 ou 16 bits
 - Hauteurs minimum et maximum, mesurées depuis le sol de départ
@@ -33,13 +33,28 @@ Modeler un terrain de 10 à 50 cm de côté, enregistrer le projet et l'exporter
 | Clic molette et glisser | Déplacer la vue |
 | Molette | Zoomer vers la souris |
 | Ctrl + molette | Changer le rayon ou la longueur d'onde |
-| Maj + clic | Lisser, ou aligner une droite tous les 15° |
+| Maj + clic | Lisser, ou aligner une droite ou une poignée tous les 15° |
 | Ctrl + clic | Inverser élever et abaisser |
 | V | Passer de la vue 3D à la vue de dessus |
 
 Sur Mac, la touche Commande remplace Ctrl.
 
-Les points, les droites et les ondes forment une couche à part. Ils restent modifiables après des coups de pinceau, et les retirer ne touche pas au reste du relief.
+### Tracer une courbe de Bézier
+
+Dans l'onglet Points, choisir Courbe, puis Bosse ou creux, ou Onde.
+
+| Geste | Effet |
+| --- | --- |
+| Clic | Poser un point : un angle |
+| Clic et glisser | Poser un point arrondi, en tirant ses poignées |
+| Clic sur le premier point | Fermer la courbe |
+| Entrée, Échap ou clic sur le dernier point | Terminer la courbe |
+| Glisser un point ou une poignée | Changer la forme |
+| Alt + glisser une poignée | La déplacer sans l'autre |
+| Glisser la courbe | La déplacer en entier |
+| Double clic sur la courbe | Ajouter un point |
+
+Les points, les droites, les courbes et les ondes forment une couche à part. Ils restent modifiables après des coups de pinceau, et les retirer ne touche pas au reste du relief.
 
 ## Exporter
 
@@ -79,7 +94,8 @@ GitHub Actions compile les paquets, les installe et les ouvre sur chaque systèm
 | --- | --- |
 | `src/heightfield.rs` | La grille de hauteurs, en millimètres |
 | `src/brush.rs` | Les pinceaux |
-| `src/elements.rs` | Les points, les droites et les ondes |
+| `src/elements.rs` | Les points, les droites, les courbes et les ondes |
+| `src/bezier.rs` | Les courbes de Bézier et la distance à une courbe |
 | `src/terrain.rs` | Le terrain modifiable : couche sculptée, éléments et relief visible |
 | `src/relief.rs`, `src/noise.rs` | Le relief généré, l'érosion et les terrasses |
 | `src/image.rs`, `src/grid.rs` | L'import d'image et le changement de finesse |
