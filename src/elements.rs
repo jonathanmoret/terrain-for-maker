@@ -2,7 +2,7 @@
 //! de Bézier, qui soulèvent le sol autour d'eux ou d'où partent des ondes. Ils
 //! restent modifiables et ne se mélangent pas au travail des pinceaux.
 
-use crate::bezier::{Bezier, Path};
+use crate::bezier::{Bezier, Path, Sweep};
 use crate::heightfield::{Heightfield, Rect, accumulate};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -344,9 +344,15 @@ impl Element {
         self.origin.is_valid() && self.effect.is_valid()
     }
 
+    /// L'onde d'une courbe ouverte garde sa forme et avance dans une seule
+    /// direction, au lieu de s'écarter de chacun de ses points.
+    pub fn sweeps(&self) -> bool {
+        matches!((&self.origin, &self.effect), (Origin::Bezier(b), Effect::Wave(_)) if b.axis().is_some())
+    }
+
     /// Zone du terrain que cet élément peut modifier.
     pub fn rect(&self, field: &Heightfield) -> Option<Rect> {
-        let endless = matches!(self.origin, Origin::Line { endless: true, .. });
+        let endless = matches!(self.origin, Origin::Line { endless: true, .. }) || self.sweeps();
         match self.effect.reach_mm() {
             Some(reach) if !endless => {
                 let (lo, hi) = self.origin.bounds();
@@ -421,10 +427,17 @@ impl Layer {
     }
 }
 
+/// Façon de mesurer la distance à un élément.
+enum Measure {
+    /// Un point ou une droite.
+    Direct,
+    Path(Path),
+    Sweep(Sweep),
+}
+
 struct Prepared {
     origin: Origin,
-    /// La courbe, si c'en est une.
-    path: Option<Path>,
+    measure: Measure,
     bounds: (Vec2, Vec2),
     wave: bool,
     reach: f32,
@@ -436,24 +449,28 @@ struct Prepared {
 
 impl Prepared {
     fn new(element: &Element, field: &Heightfield, rect: Rect) -> Self {
-        let path = match &element.origin {
-            Origin::Bezier(b) => Some(Path::new(b)),
-            _ => None,
+        let measure = match &element.origin {
+            Origin::Bezier(b) => match Sweep::new(b).filter(|_| element.sweeps()) {
+                Some(sweep) => Measure::Sweep(sweep),
+                None => Measure::Path(Path::new(b)),
+            },
+            _ => Measure::Direct,
         };
         let corner = |x: usize, y: usize| Vec2::new(x as f32, y as f32) * field.spacing();
         let (lo, hi) = (corner(rect.x0, rect.y0), corner(rect.x1, rect.y1));
-        let farthest = match &path {
+        let farthest = match &measure {
             // La distance la plus grande peut être atteinte n'importe où, par
             // exemple au milieu d'une boucle. Celle-ci la dépasse toujours.
-            Some(path) => {
+            Measure::Path(path) => {
                 let center = path.nearest(lo.midpoint(hi), f32::INFINITY);
                 center.map_or(0.0, |c| c.distance) + lo.distance(hi) / 2.0
             }
             // Elle est atteinte dans un coin.
-            None => [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]
+            Measure::Direct => [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]
                 .map(|p| element.origin.distance(p))
                 .into_iter()
                 .fold(0.0, f32::max),
+            Measure::Sweep(sweep) => sweep.farthest(lo, hi),
         };
         let reach = element.effect.reach_mm().unwrap_or(farthest + 1.0);
         let step = match &element.effect {
@@ -464,7 +481,7 @@ impl Prepared {
         let count = (used / step).ceil() as usize + 2;
         Self {
             origin: element.origin.clone(),
-            path,
+            measure,
             bounds: element.origin.bounds(),
             wave: matches!(element.effect, Effect::Wave(_)),
             reach: used,
@@ -494,6 +511,9 @@ impl Prepared {
                 let middle = a[0] + (y_mm - a[1]) * dx / dy;
                 let half = self.reach * dx.hypot(dy) / dy.abs();
                 (middle - half, middle + half)
+            }
+            Origin::Bezier(_) if matches!(self.measure, Measure::Sweep(_)) => {
+                (f32::NEG_INFINITY, f32::INFINITY)
             }
             Origin::Bezier(_) => (self.bounds.0.x - self.reach, self.bounds.1.x + self.reach),
         }
@@ -590,11 +610,16 @@ impl Sampler {
                 }
             };
             let point = |x: usize| Vec2::new(x as f32 * s, y_mm);
-            let Some(path) = &e.path else {
-                for x in first..last {
-                    add(x, e.origin.distance(point(x)));
+            let path = match &e.measure {
+                Measure::Path(path) => path,
+                Measure::Direct => {
+                    (first..last).for_each(|x| add(x, e.origin.distance(point(x))));
+                    continue;
                 }
-                continue;
+                Measure::Sweep(sweep) => {
+                    (first..last).for_each(|x| add(x, sweep.distance(point(x))));
+                    continue;
+                }
             };
             near.prepare(path, e.reach, s, [y / BLOCK, x0, count]);
             let mut x = first;
@@ -776,15 +801,51 @@ mod tests {
     }
 
     #[test]
+    fn the_wave_of_an_open_curve_repeats_its_shape() {
+        let mut nodes = [[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]].map(|p| Node::corner(p.into()));
+        nodes[0].after = [10.0, 15.0];
+        nodes[1].before = [-10.0, 15.0];
+        nodes[1].after = [10.0, -15.0];
+        nodes[2].before = [-10.0, -15.0];
+        let layer = wave(
+            Origin::Bezier(Bezier {
+                nodes: nodes.to_vec(),
+                closed: false,
+            }),
+            Wave::default(),
+        );
+        // La même coupe se retrouve une longueur d'onde plus loin.
+        for x in 0..=100 {
+            for y in [0, 5, 10] {
+                let (a, b) = (at(&layer, x, y), at(&layer, x, y + 20));
+                assert!((a - b).abs() < 0.02, "{x} {y} : {a} {b}");
+            }
+        }
+        // Le creux est à une demi-onde de la courbe, même dans une pente.
+        assert!((at(&layer, 50, 50) - 3.0).abs() < 0.01);
+        assert!((at(&layer, 50, 60) + 3.0).abs() < 0.01);
+    }
+
+    #[test]
     fn a_curve_without_handles_acts_like_a_line() {
         let (a, b) = (Vec2::new(30.0, 20.0), Vec2::new(70.0, 55.0));
         let curve = Origin::Bezier(Bezier {
             nodes: vec![Node::corner(a), Node::corner(b)],
             closed: false,
         });
-        for effect in [Effect::Bump(Bump::default()), Effect::Wave(Wave::default())] {
+        // L'onde de la courbe avance tout droit, comme celle d'une droite
+        // prolongée.
+        let endless = Origin::Line {
+            a: a.into(),
+            b: b.into(),
+            endless: true,
+        };
+        for (effect, line) in [
+            (Effect::Bump(Bump::default()), Origin::line(a, b)),
+            (Effect::Wave(Wave::default()), endless),
+        ] {
             let layer = |origin| only(Element { origin, effect });
-            let (line, curve) = (layer(Origin::line(a, b)), layer(curve.clone()));
+            let (line, curve) = (layer(line), layer(curve.clone()));
             for i in 0..=100 {
                 let (x, y) = (i, i * 37 % 101);
                 assert!((at(&line, x, y) - at(&curve, x, y)).abs() < 1e-2);

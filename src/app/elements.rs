@@ -2,7 +2,7 @@
 //! courbes de Bézier et des ondes.
 
 use super::{EditorApp, length_slider, number, parse_number, percent_slider};
-use crate::bezier::{self, Bezier, Node, Path, Side};
+use crate::bezier::{self, Bezier, Node, Path, Side, Sweep};
 use crate::elements::{
     Bump, Combine, Curve, Effect, Element, Layer, MAX_HEIGHT_MM, MAX_RADIUS_MM, MAX_WAVELENGTH_MM,
     MIN_RADIUS_MM, MIN_WAVELENGTH_MM, Origin, Wave, WaveShape,
@@ -606,7 +606,7 @@ impl EditorApp {
             let width = if selected { 2.5 } else { 1.5 };
             if selected && let Some(reach) = e.effect.reach_mm() {
                 let stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.7));
-                for path in self.outline(&e.origin, reach) {
+                for path in self.outline(e, reach) {
                     self.draw_path(painter, view, &path, stroke);
                 }
             }
@@ -702,11 +702,18 @@ impl EditorApp {
     }
 
     /// Limite de diffusion autour d'un élément.
-    fn outline(&self, origin: &Origin, reach: f32) -> Vec<Vec<Vec2>> {
+    fn outline(&self, e: &Element, reach: f32) -> Vec<Vec<Vec2>> {
+        let origin = &e.origin;
         let (a, b) = match origin {
             Origin::Point(a) => (Vec2::from(*a), Vec2::from(*a)),
             Origin::Line { a, b, .. } => (Vec2::from(*a), Vec2::from(*b)),
-            Origin::Bezier(b) => return Path::new(b).outline(reach),
+            Origin::Bezier(b) => {
+                let sweep = Sweep::new(b).filter(|_| e.sweeps());
+                return match sweep {
+                    Some(sweep) => sweep.outline(reach),
+                    None => Path::new(b).outline(reach),
+                };
+            }
         };
         let along = (b - a).normalize_or_zero();
         if matches!(origin, Origin::Line { endless: true, .. }) {

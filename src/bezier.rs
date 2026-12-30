@@ -110,6 +110,16 @@ impl Bezier {
         })
     }
 
+    /// Direction du premier au dernier point d'une courbe ouverte. Vide s'ils
+    /// sont au même endroit.
+    pub fn axis(&self) -> Option<Vec2> {
+        if self.closed {
+            return None;
+        }
+        let (first, last) = (self.nodes.first()?.at(), self.nodes.last()?.at());
+        (first.distance(last) > 1e-2).then(|| (last - first).normalize())
+    }
+
     /// Une cubique entre deux points d'ancrage qui se suivent.
     fn cubics(&self) -> Vec<[Vec2; 4]> {
         let n = self.nodes.len();
@@ -223,6 +233,12 @@ fn position([a, b, c, d]: [Vec2; 4], t: f32) -> Vec2 {
     a * (s * s * s) + b * (3.0 * s * s * t) + c * (3.0 * s * t * t) + d * (t * t * t)
 }
 
+/// Direction de la cubique, d'autant plus longue qu'elle avance vite.
+fn speed([a, b, c, d]: [Vec2; 4], t: f32) -> Vec2 {
+    let s = 1.0 - t;
+    3.0 * ((b - a) * (s * s) + (c - b) * (2.0 * s * t) + (d - c) * (t * t))
+}
+
 /// Points à relier pour dessiner une cubique, les deux bouts compris.
 pub fn flatten(cubic: [Vec2; 4]) -> impl Iterator<Item = Vec2> {
     let n = pieces(cubic);
@@ -255,6 +271,24 @@ impl Piece {
     }
 }
 
+/// Découpe des cubiques en segments qui les suivent d'assez près.
+fn split(cubics: &[[Vec2; 4]]) -> Vec<Piece> {
+    let mut segments = Vec::new();
+    for (cubic, &c) in cubics.iter().enumerate() {
+        let n = pieces(c) as f32;
+        let points: Vec<Vec2> = flatten(c).collect();
+        segments.extend(points.windows(2).enumerate().map(|(i, pair)| Piece {
+            a: pair[0],
+            b: pair[1],
+            along: (pair[1] - pair[0]) / pair[0].distance_squared(pair[1]).max(1e-12),
+            cubic,
+            from: i as f32 / n,
+            to: (i + 1) as f32 / n,
+        }));
+    }
+    segments
+}
+
 /// Une courbe prête pour de nombreux calculs de distance.
 pub struct Path {
     cubics: Vec<[Vec2; 4]>,
@@ -268,19 +302,7 @@ impl Path {
     /// La courbe doit être valide.
     pub fn new(bezier: &Bezier) -> Self {
         let cubics = bezier.cubics();
-        let mut segments = Vec::new();
-        for (cubic, &c) in cubics.iter().enumerate() {
-            let n = pieces(c) as f32;
-            let points: Vec<Vec2> = flatten(c).collect();
-            segments.extend(points.windows(2).enumerate().map(|(i, pair)| Piece {
-                a: pair[0],
-                b: pair[1],
-                along: (pair[1] - pair[0]) / pair[0].distance_squared(pair[1]).max(1e-12),
-                cubic,
-                from: i as f32 / n,
-                to: (i + 1) as f32 / n,
-            }));
-        }
+        let segments = split(&cubics);
         let leaves = segments.len().next_power_of_two();
         // Une feuille vide est infiniment loin.
         let mut boxes = vec![(Vec2::INFINITY, Vec2::NEG_INFINITY); 2 * leaves];
@@ -411,7 +433,7 @@ impl Path {
         for _ in 0..2 {
             let s = 1.0 - t;
             let away = position([a, b, c, d], t) - p;
-            let speed = 3.0 * (e * (s * s) + f * (2.0 * s * t) + g * (t * t));
+            let speed = speed([a, b, c, d], t);
             let turn = 6.0 * ((f - e) * s + (g - f) * t);
             let slope = speed.length_squared() + away.dot(turn);
             if slope <= 1e-9 {
@@ -484,6 +506,200 @@ impl Path {
         }
         lines
     }
+}
+
+/// Une courbe ouverte qui se déplace sans se déformer, à la perpendiculaire de
+/// l'axe entre son premier et son dernier point.
+pub struct Sweep {
+    start: Vec2,
+    axis: Vec2,
+    /// Cubiques vues depuis l'axe : X le long de l'axe, Y en travers.
+    cubics: Vec<[Vec2; 4]>,
+    pieces: Vec<Piece>,
+    spans: Vec<Span>,
+    /// Segments présents dans chaque tranche de l'axe.
+    slices: Vec<Vec<u32>>,
+    slices_per_mm: f32,
+    /// Endroits extrêmes le long de l'axe, et pente de la suite de la courbe.
+    ends: [(Vec2, f32); 2],
+}
+
+/// Un segment vu depuis l'axe.
+struct Span {
+    low: f32,
+    high: f32,
+    /// Hauteur en travers de l'axe, de `low` à `high`, par un polynôme. Vide là
+    /// où la courbe est trop raide pour cela.
+    fit: Option<[f32; 4]>,
+}
+
+impl Span {
+    fn new(piece: &Piece, cubic: [Vec2; 4]) -> Self {
+        // Du bout le plus bas le long de l'axe au plus haut.
+        let mut ends = [(piece.a, piece.from), (piece.b, piece.to)];
+        if piece.b.x < piece.a.x {
+            ends.reverse();
+        }
+        let [(a, from), (b, to)] = ends;
+        let wide = b.x - a.x;
+        let slope = |t| {
+            let v = speed(cubic, t);
+            v.y / v.x * wide
+        };
+        let (m, n) = (slope(from), slope(to));
+        let rise = b.y - a.y;
+        // Près d'un demi-tour, les pentes s'emballent.
+        let gentle = |v: f32| (v - rise).abs() <= 0.2 * wide;
+        Self {
+            low: a.x,
+            high: b.x,
+            fit: (wide > 1e-3 && gentle(m) && gentle(n)).then_some([
+                a.y,
+                m,
+                3.0 * rise - 2.0 * m - n,
+                m + n - 2.0 * rise,
+            ]),
+        }
+    }
+}
+
+/// Pente la plus raide d'une courbe prolongée au-delà de ses bouts.
+const MAX_SLOPE: f32 = 1.0;
+
+impl Sweep {
+    /// Vide si la courbe n'a pas d'axe.
+    pub fn new(bezier: &Bezier) -> Option<Self> {
+        let axis = bezier.axis()?;
+        let start = bezier.nodes[0].at();
+        let cubics: Vec<[Vec2; 4]> = bezier
+            .cubics()
+            .into_iter()
+            .map(|c| c.map(|p| turn(p - start, axis)))
+            .collect();
+        let pieces = split(&cubics);
+        let points = || pieces.iter().flat_map(|s| [s.a, s.b]);
+        let low = points().reduce(|a, b| if b.x < a.x { b } else { a })?;
+        let high = points().reduce(|a, b| if b.x > a.x { b } else { a })?;
+        // Un bout se prolonge tout droit. Si la courbe le dépasse avant de
+        // revenir, elle continue le long de l'axe.
+        let (first, last) = (cubics[0], cubics[cubics.len() - 1]);
+        let slope = |extreme: Vec2, [a, b, c, d]: [Vec2; 4]| {
+            let away = [b, c, d].into_iter().find(|p| p.distance(a) > 1e-3);
+            match away {
+                Some(p) if extreme == a => {
+                    let v = p - a;
+                    (v.y / v.x.abs().max(1e-6)).clamp(-MAX_SLOPE, MAX_SLOPE) * v.x.signum()
+                }
+                _ => 0.0,
+            }
+        };
+        let [a, b, c, d] = last;
+        let ends = [(low, slope(low, first)), (high, slope(high, [d, c, b, a]))];
+        let count = pieces.len();
+        let slices_per_mm = count as f32 / (high.x - low.x).max(1e-3);
+        let mut slices = vec![Vec::new(); count];
+        for (i, s) in pieces.iter().enumerate() {
+            let slice = |x: f32| (((x - low.x) * slices_per_mm) as usize).min(count - 1);
+            for list in &mut slices[slice(s.a.x.min(s.b.x))..=slice(s.a.x.max(s.b.x))] {
+                list.push(i as u32);
+            }
+        }
+        let spans = pieces
+            .iter()
+            .map(|s| Span::new(s, cubics[s.cubic]))
+            .collect();
+        Some(Self {
+            start,
+            axis,
+            cubics,
+            pieces,
+            spans,
+            slices,
+            slices_per_mm,
+            ends,
+        })
+    }
+
+    /// Distance entre `p` et la courbe, mesurée en travers de l'axe. Si la
+    /// courbe revient sur ses pas, son passage le plus proche compte.
+    pub fn distance(&self, p: Vec2) -> f32 {
+        let q = turn(p - self.start, self.axis);
+        let [(low, before), (high, after)] = self.ends;
+        if q.x <= low.x {
+            return (q.y - low.y - before * (q.x - low.x)).abs();
+        }
+        if q.x >= high.x {
+            return (q.y - high.y - after * (q.x - high.x)).abs();
+        }
+        let slice = ((q.x - low.x) * self.slices_per_mm) as usize;
+        self.slices[slice.min(self.slices.len() - 1)]
+            .iter()
+            .map(|&i| (i as usize, &self.spans[i as usize]))
+            .filter(|(_, s)| s.low <= q.x && q.x <= s.high)
+            .map(|(i, s)| {
+                let y = match s.fit {
+                    Some([a, b, c, d]) => {
+                        let u = (q.x - s.low) / (s.high - s.low);
+                        a + u * (b + u * (c + u * d))
+                    }
+                    None => self.height(&self.pieces[i], q.x),
+                };
+                (q.y - y).abs()
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Place en travers de l'axe de la vraie courbe, dans un segment raide.
+    fn height(&self, piece: &Piece, x: f32) -> f32 {
+        let [a, b, c, d] = self.cubics[piece.cubic];
+        let wide = piece.b.x - piece.a.x;
+        if wide.abs() < 1e-5 {
+            return piece.a.y;
+        }
+        let mut t = piece.from + (piece.to - piece.from) * (x - piece.a.x) / wide;
+        for _ in 0..3 {
+            let speed = speed([a, b, c, d], t).x;
+            if speed.abs() < 1e-3 {
+                break;
+            }
+            let miss = position([a, b, c, d], t).x - x;
+            t = (t - miss / speed).clamp(piece.from, piece.to);
+        }
+        position([a, b, c, d], t).y
+    }
+
+    /// Une distance que `distance` ne dépasse pas dans ce rectangle.
+    pub fn farthest(&self, lo: Vec2, hi: Vec2) -> f32 {
+        let corners = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)];
+        let corners = corners.map(|p| turn(p - self.start, self.axis));
+        let points = self.cubics.iter().flatten();
+        let curve = points.fold(0.0f32, |m, p| m.max(p.y.abs()));
+        let across = corners.iter().fold(0.0f32, |m, q| m.max(q.y.abs()));
+        let beyond = self.ends.map(|(end, slope)| {
+            let along = corners.iter().map(|q| (q.x - end.x).abs());
+            along.fold(0.0, f32::max) * slope.abs()
+        });
+        across + curve + beyond[0].max(beyond[1])
+    }
+
+    /// La courbe à cette distance, de chaque côté.
+    pub fn outline(&self, reach: f32) -> Vec<Vec<Vec2>> {
+        let path = |side: f32| {
+            let points = self.cubics.iter().copied().flat_map(flatten);
+            points
+                .map(|q| {
+                    let q = q + Vec2::new(0.0, side * reach);
+                    self.start + self.axis * q.x + self.axis.perp() * q.y
+                })
+                .collect()
+        };
+        vec![path(1.0), path(-1.0)]
+    }
+}
+
+/// Coordonnées de `v` le long de l'axe, puis en travers.
+fn turn(v: Vec2, axis: Vec2) -> Vec2 {
+    Vec2::new(v.dot(axis), v.dot(axis.perp()))
 }
 
 #[cfg(test)]
@@ -560,6 +776,93 @@ mod tests {
         for (x, y, d) in [(30.0, 15.0, 5.0), (57.0, 30.0, 7.0), (0.0, 10.0, 10.0)] {
             assert!((distance(x, y) - d).abs() < 1e-3, "{x} {y}");
         }
+    }
+
+    #[test]
+    fn a_swept_curve_keeps_its_shape() {
+        // L'axe est en biais, et la courbe reste entre ses deux bouts.
+        let bezier = Bezier {
+            nodes: vec![
+                node([20.0, 20.0], [0.0, 0.0], [20.0, 0.0]),
+                node([50.0, 60.0], [-15.0, -8.0], [15.0, 8.0]),
+                node([100.0, 60.0], [-20.0, 25.0], [0.0, 0.0]),
+            ],
+            closed: false,
+        };
+        let sweep = Sweep::new(&bezier).unwrap();
+        let across = bezier.axis().unwrap().perp();
+        for cubic in bezier.cubics() {
+            for p in (0..=500).map(|i| position(cubic, i as f32 / 500.0)) {
+                for shift in [-70.0, -3.0, 0.0, 12.5, 80.0] {
+                    let q = p + across * shift;
+                    let d = sweep.distance(q);
+                    assert!((d - shift.abs()).abs() < 2e-3, "{p} {shift} {d}");
+                    assert!(d <= sweep.farthest(q, q));
+                }
+            }
+        }
+        for p in sweep.outline(7.0).concat() {
+            assert!((sweep.distance(p) - 7.0).abs() < 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_swept_curve_is_continuous_beyond_its_ends() {
+        let sweep = Sweep::new(&Bezier {
+            nodes: vec![
+                node([40.0, 50.0], [0.0; 2], [10.0, 5.0]),
+                node([80.0, 50.0], [-10.0, 5.0], [0.0; 2]),
+            ],
+            closed: false,
+        })
+        .unwrap();
+        // La courbe continue tout droit, sans angle.
+        for (x, y) in [(20.0, 40.0), (100.0, 40.0), (40.0, 50.0), (80.0, 50.0)] {
+            assert!(sweep.distance(Vec2::new(x, y)) < 1e-3, "{x} {y}");
+        }
+        let row: Vec<f32> = (0..=1200)
+            .map(|i| sweep.distance(Vec2::new(i as f32 * 0.1, 90.0)))
+            .collect();
+        for w in row.windows(3) {
+            assert!((w[0] - 2.0 * w[1] + w[2]).abs() < 2e-3, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn a_curve_that_turns_back_is_swept_everywhere() {
+        // Un S couché, une boucle, et un bout vertical.
+        for nodes in [
+            vec![
+                node([20.0, 20.0], [0.0; 2], [100.0, 0.0]),
+                node([60.0, 60.0], [-100.0, 0.0], [0.0; 2]),
+            ],
+            vec![
+                node([20.0, 20.0], [0.0; 2], [-30.0, 40.0]),
+                node([60.0, 20.0], [30.0, 40.0], [0.0; 2]),
+            ],
+            vec![
+                node([20.0, 20.0], [0.0; 2], [0.0, 30.0]),
+                node([60.0, 20.0], [0.0, 30.0], [0.0; 2]),
+                node([90.0, 20.0], [0.0; 2], [0.0; 2]),
+            ],
+        ] {
+            let closed = false;
+            let sweep = Sweep::new(&Bezier { nodes, closed }).unwrap();
+            for i in 0..40_000 {
+                let p = Vec2::new((i % 200) as f32, (i / 200) as f32) * 0.6 - 10.0;
+                let d = sweep.distance(p);
+                assert!(d.is_finite() && d <= sweep.farthest(p, p) + 1e-3, "{p} {d}");
+            }
+        }
+        let corner = Node::corner(Vec2::ONE);
+        let nodes = vec![corner; 2];
+        assert!(
+            Sweep::new(&Bezier {
+                nodes,
+                closed: false
+            })
+            .is_none()
+        );
     }
 
     #[test]

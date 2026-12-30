@@ -54,6 +54,8 @@ Dans l'onglet Points, choisir Courbe, puis Bosse ou creux, ou Onde.
 | Glisser la courbe | La déplacer en entier |
 | Double clic sur la courbe | Ajouter un point |
 
+L'onde d'une courbe ouverte la duplique sans la déformer, dans une seule direction : à la perpendiculaire de l'axe entre son premier et son dernier point. Au-delà de ses deux bouts, la courbe continue tout droit. L'onde d'une courbe fermée s'écarte de tout son contour.
+
 Les points, les droites, les courbes et les ondes forment une couche à part. Ils restent modifiables après des coups de pinceau, et les retirer ne touche pas au reste du relief.
 
 ## Exporter
