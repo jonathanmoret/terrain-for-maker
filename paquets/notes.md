@@ -21,8 +21,8 @@ L'application n'a pas de signature payante, donc le système demande une confirm
 Le paquet `.msi` installe l'application pour tous les utilisateurs. Il convient aux stratégies de groupe et à Intune. En ligne de commande, avec des droits d'administrateur :
 
 ```bat
-msiexec /i TerrainForMaker-1.0.0-Windows.msi /qn
-msiexec /x TerrainForMaker-1.0.0-Windows.msi /qn
+msiexec /i TerrainForMaker-1.1.0-Windows.msi /qn
+msiexec /x TerrainForMaker-1.1.0-Windows.msi /qn
 ```
 
 La première commande installe sans rien afficher, la seconde désinstalle. Une version plus récente remplace l'ancienne.
