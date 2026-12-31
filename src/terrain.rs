@@ -2,7 +2,7 @@
 //! d'éléments, et le relief visible qui les réunit.
 
 use crate::brush::{self, Brush, Stroke, Tool};
-use crate::elements::Layer;
+use crate::elements::{Layer, Scratch};
 use crate::heightfield::{Heightfield, Rect, accumulate};
 use crate::history::{History, Step};
 use crate::limits::Limits;
@@ -235,11 +235,12 @@ impl Terrain {
                     let sampler = self.layer.sampler(&self.field, rect);
                     let w = rect.width();
                     let mut points = vec![0.0; w];
+                    let mut scratch = Scratch::default();
                     let mut updated = Vec::with_capacity(saved.len());
                     for (line, y) in saved.chunks_mut(w).zip(rect.y0..) {
                         let at = y * cols + rect.x0;
                         if !sampler.is_empty() {
-                            sampler.row(rect.x0, y, &mut points);
+                            sampler.row(&mut scratch, rect.x0, y, &mut points);
                         }
                         for (k, before) in line.iter_mut().enumerate() {
                             let (now, old) = (self.field.data()[at + k], self.sculpt[at + k]);
@@ -315,8 +316,8 @@ impl Terrain {
             .with_min_len(16)
             .enumerate()
             .for_each_init(
-                || vec![0.0; rect.width()],
-                |points, (i, line)| {
+                || (vec![0.0; rect.width()], Scratch::default()),
+                |(points, scratch), (i, line)| {
                     let y = rect.y0 + i;
                     let base = &sculpt[y * cols + rect.x0..y * cols + rect.x1];
                     let out = &mut line[rect.x0..rect.x1];
@@ -324,7 +325,7 @@ impl Terrain {
                         out.copy_from_slice(base);
                         return;
                     }
-                    sampler.row(rect.x0, y, points);
+                    sampler.row(scratch, rect.x0, y, points);
                     for ((h, &b), &p) in out.iter_mut().zip(base).zip(points.iter()) {
                         *h = match limits {
                             Some(l) if p != 0.0 => l.hold(b, b + p),

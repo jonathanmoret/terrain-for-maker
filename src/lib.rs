@@ -4,6 +4,7 @@
 //! fenêtre ni de la carte graphique : il se teste sans écran.
 
 pub mod app;
+pub mod bezier;
 pub mod brush;
 pub mod camera;
 pub mod contour;

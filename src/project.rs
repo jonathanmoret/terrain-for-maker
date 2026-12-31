@@ -1,8 +1,8 @@
 //! Le fichier projet : une archive zip qui contient une description en JSON
-//! (dimensions, limites, points, droites et ondes) et les hauteurs brutes de la
-//! couche sculptée.
+//! (dimensions, limites, points, droites, courbes et ondes) et les hauteurs brutes
+//! de la couche sculptée.
 
-use crate::elements::{Effect, Element, Layer};
+use crate::elements::{Effect, Element, Layer, Origin};
 use crate::heightfield::{Heightfield, MAX_SIDE_MM, MIN_SPACING_MM, samples_for};
 use crate::limits::Limits;
 use crate::terrain::Terrain;
@@ -17,9 +17,12 @@ const FORMAT: &str = "terrain-for-maker";
 /// La version 2 ajoute la couche d'éléments. Un projet qui n'en contient pas
 /// reste lisible par la première version de l'application. La version 3 compte
 /// l'atténuation des ondes par longueur d'onde, et non plus tous les 100 mm.
-const VERSION: u32 = 3;
+/// La version 4 ajoute les courbes de Bézier.
+const VERSION: u32 = 4;
 const MANIFEST: &str = "projet.json";
 const HEIGHTS: &str = "hauteurs.f32";
+/// Taille maximale de la description, au-delà du plus grand projet possible.
+const MAX_MANIFEST_BYTES: u64 = 1 << 25;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -56,11 +59,14 @@ struct Manifest {
 
 /// La plus ancienne version qui lit ces éléments sans erreur.
 fn version_for(layer: Option<&Layer>) -> u32 {
-    let damped = |e: &Element| matches!(&e.effect, Effect::Wave(w) if w.damping != 0.0);
-    match layer {
-        None => 1,
-        Some(layer) if !layer.elements.iter().any(damped) => 2,
-        Some(_) => VERSION,
+    let Some(layer) = layer else { return 1 };
+    let any = |test: fn(&Element) -> bool| layer.elements.iter().any(test);
+    if any(|e| matches!(e.origin, Origin::Bezier(_))) {
+        VERSION
+    } else if any(|e| matches!(&e.effect, Effect::Wave(w) if w.damping != 0.0)) {
+        3
+    } else {
+        2
     }
 }
 
@@ -112,7 +118,7 @@ impl Project {
         let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
         let mut json = Vec::new();
         zip.by_name(MANIFEST)?
-            .take(1 << 23)
+            .take(MAX_MANIFEST_BYTES)
             .read_to_end(&mut json)?;
         let m: Manifest =
             serde_json::from_slice(&json).map_err(|_| invalid("description illisible"))?;
@@ -196,7 +202,8 @@ pub fn replace_file<E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elements::{Bump, Combine, Curve, Origin, Wave};
+    use crate::bezier::{Bezier, Node};
+    use crate::elements::{Bump, Combine, Curve, MAX_ELEMENTS, MAX_NODES, Wave};
     use glam::Vec2;
 
     fn sample(elements: Vec<Element>) -> Project {
@@ -239,7 +246,50 @@ mod tests {
                     ..Default::default()
                 }),
             },
+            curve(3),
         ]
+    }
+
+    fn curve(count: usize) -> Element {
+        let node = |i| Node {
+            at: [100.0 / (i + 3) as f32, -10.123_456],
+            before: [-1.234_567_8, 7.654_321],
+            after: [1.234_567_8, -7.654_321],
+        };
+        Element {
+            origin: Origin::Bezier(Bezier {
+                nodes: (0..count).map(node).collect(),
+                closed: true,
+            }),
+            effect: Effect::Bump(Bump::default()),
+        }
+    }
+
+    #[test]
+    fn the_largest_layer_fits_in_the_description() {
+        let mut elements = vec![elements()[1].clone(); MAX_ELEMENTS - 1];
+        elements.push(curve(MAX_NODES));
+        let manifest = Manifest {
+            format: FORMAT.into(),
+            version: VERSION,
+            cols: 2,
+            rows: 2,
+            spacing_mm: 1.0,
+            base_mm: 3.0,
+            limits: None,
+            layer: Some(Layer {
+                elements,
+                combine: Combine::Add,
+            }),
+        };
+        assert!(manifest.layer.as_ref().unwrap().is_valid());
+        let json = serde_json::to_vec_pretty(&manifest).unwrap();
+        // Une marge pour des nombres plus longs.
+        assert!(
+            (json.len() as u64) < MAX_MANIFEST_BYTES / 2,
+            "{}",
+            json.len()
+        );
     }
 
     #[test]
@@ -267,7 +317,8 @@ mod tests {
         for (elements, version) in [
             (Vec::new(), 1),
             (elements()[..1].to_vec(), 2),
-            (elements(), 3),
+            (elements()[..2].to_vec(), 3),
+            (elements(), 4),
         ] {
             sample(elements).save(&path).unwrap();
             let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
@@ -295,7 +346,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut heights)
             .unwrap();
-        let old = json.replace("\"version\": 3", "\"version\": 2");
+        let old = json.replace("\"version\": 4", "\"version\": 2");
         assert_ne!(old, json);
         let mut zip = ZipWriter::new(File::create(&path).unwrap());
         let options = SimpleFileOptions::default();
